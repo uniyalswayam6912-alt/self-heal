@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import DateTime, String, Text, func
+from sqlalchemy import DateTime, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from backend.background_job_service.database import Base
@@ -14,15 +14,21 @@ class Job(Base):
         index=True,
     )
 
+    owner_id: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        index=True,
+    )
+
     job_type: Mapped[str] = mapped_column(
         String(100),
         nullable=False,
     )
 
     source_service: Mapped[str] = mapped_column(
-    String(100),
-    nullable=False,
-    index=True,
+        String(100),
+        nullable=False,
+        index=True,
     )
 
     status: Mapped[str] = mapped_column(

@@ -1,31 +1,52 @@
-
+import logging
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
 import jwt
 from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.security import OAuth2PasswordBearer
-from pydantic import BaseModel, EmailStr, Field
 from pwdlib import PasswordHash
-from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from pydantic import BaseModel, EmailStr, Field
+from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from backend.auth_service.database import Base, SessionLocal, engine
 from backend.auth_service.models import User
 
+logger = logging.getLogger(__name__)
+
+
+def get_allowed_origins() -> list[str]:
+    raw = os.getenv("ALLOWED_ORIGINS", "")
+    return [origin.strip() for origin in raw.split(",") if origin.strip()]
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    Base.metadata.create_all(bind=engine)
+    if os.getenv("AUTO_CREATE_TABLES", "false").lower() == "true":
+        Base.metadata.create_all(bind=engine)
     yield
+
 
 app = FastAPI(
     title="Self-Heal Authentication Service",
-    version="0.3.0",
-    lifespan= lifespan,
+    version="0.4.0",
+    lifespan=lifespan,
 )
+
+allowed_origins = get_allowed_origins()
+if allowed_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=allowed_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
 
 def get_db():
@@ -38,7 +59,7 @@ def get_db():
 
 JWT_SECRET_KEY = os.environ["JWT_SECRET_KEY"]
 JWT_ALGORITHM = "HS256"
-ACCESS_TOKEN_MINUTES = 30
+ACCESS_TOKEN_MINUTES = int(os.getenv("ACCESS_TOKEN_MINUTES", "30"))
 
 password_hash = PasswordHash.recommended()
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/login")
@@ -51,10 +72,11 @@ class UserRegister(BaseModel):
 
 class UserLogin(BaseModel):
     email: EmailStr
-    password: str
+    password: str = Field(min_length=1, max_length=128)
 
 
 class UserResponse(BaseModel):
+    id: int
     email: EmailStr
     message: str
 
@@ -65,12 +87,26 @@ class TokenResponse(BaseModel):
 
 
 @app.get("/health")
-def health_check():
+def health_check(db: Session = Depends(get_db)):
+    try:
+        db.execute(text("SELECT 1"))
+        db_status = "healthy"
+    except SQLAlchemyError:
+        logger.exception("Database health check failed")
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={
+                "service": "auth-service",
+                "status": "unhealthy",
+                "dependencies": {"database": "unhealthy"},
+            },
+        )
+
     return {
         "service": "auth-service",
         "status": "healthy",
+        "dependencies": {"database": db_status},
     }
-
 
 
 @app.post(
@@ -82,7 +118,7 @@ def register_user(
     request: UserRegister,
     db: Session = Depends(get_db),
 ):
-    email = str(request.email).lower()
+    email = str(request.email).strip().lower()
 
     existing_user = db.scalar(
         select(User).where(User.email == email)
@@ -103,19 +139,26 @@ def register_user(
 
     try:
         db.commit()
+        db.refresh(user)
     except IntegrityError:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="A user with this email already exists",
         )
+    except SQLAlchemyError:
+        db.rollback()
+        logger.exception("Failed to register user")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to register user",
+        )
 
     return UserResponse(
-        email=email,
+        id=user.id,
+        email=user.email,
         message="User registered successfully",
     )
-
-
 
 
 @app.post("/login", response_model=TokenResponse)
@@ -123,7 +166,7 @@ def login_user(
     request: UserLogin,
     db: Session = Depends(get_db),
 ):
-    email = str(request.email).lower()
+    email = str(request.email).strip().lower()
 
     user = db.scalar(
         select(User).where(User.email == email)
@@ -141,7 +184,8 @@ def login_user(
 
     now = datetime.now(timezone.utc)
     payload = {
-        "sub": email,
+        "sub": user.email,
+        "user_id": user.id,
         "iat": now,
         "exp": now + timedelta(minutes=ACCESS_TOKEN_MINUTES),
     }
@@ -155,9 +199,11 @@ def login_user(
     return TokenResponse(access_token=token)
 
 
-
 @app.get("/me")
-def get_current_user(token: str = Depends(oauth2_scheme)):
+def get_current_user(
+    token: str = Depends(oauth2_scheme),
+    db: Session = Depends(get_db),
+):
     try:
         payload = jwt.decode(
             token,
@@ -165,7 +211,7 @@ def get_current_user(token: str = Depends(oauth2_scheme)):
             algorithms=[JWT_ALGORITHM],
             options={"require": ["sub", "exp"]},
         )
-        email = payload["sub"]
+        email = str(payload["sub"]).strip().lower()
 
     except jwt.InvalidTokenError:
         raise HTTPException(
@@ -174,7 +220,19 @@ def get_current_user(token: str = Depends(oauth2_scheme)):
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    user = db.scalar(
+        select(User).where(User.email == email)
+    )
+
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User not found",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     return {
-        "email": email,
+        "id": user.id,
+        "email": user.email,
         "message": "You are authenticated",
     }

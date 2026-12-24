@@ -1,7 +1,8 @@
 from datetime import datetime
 
-from sqlalchemy import DateTime, String, Text, func
+from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column
+
 from backend.integration_service.database import Base
 
 
@@ -10,6 +11,12 @@ class Integration(Base):
 
     id: Mapped[int] = mapped_column(
         primary_key=True,
+        index=True,
+    )
+
+    owner_id: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
         index=True,
     )
 
@@ -102,6 +109,7 @@ class IntegrationLog(Base):
     )
 
     integration_id: Mapped[int] = mapped_column(
+        ForeignKey("integrations.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )

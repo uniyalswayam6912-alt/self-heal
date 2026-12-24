@@ -1,4 +1,3 @@
-
 services:
   api-gateway:
     build:
@@ -7,10 +6,32 @@ services:
     container_name: self-heal-api-gateway
     ports:
       - "8010:8000"
+    environment:
+      AUTH_SERVICE_URL: http://auth-service:8000
+      PROJECT_TASK_SERVICE_URL: http://project-task-service:8000
+      BACKGROUND_JOB_SERVICE_URL: http://background-job-service:8000
+      NOTIFICATION_SERVICE_URL: http://notification-service:8000
+      INTEGRATION_SERVICE_URL: http://integration-service:8000
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      GATEWAY_TIMEOUT_SECONDS: ${GATEWAY_TIMEOUT_SECONDS:-15}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
     restart: unless-stopped
     depends_on:
-      - auth-service
-      - project-task-service
+      auth-service:
+        condition: service_healthy
+      project-task-service:
+        condition: service_healthy
+      background-job-service:
+        condition: service_healthy
+      notification-service:
+        condition: service_healthy
+      integration-service:
+        condition: service_healthy
 
   auth-service:
     build:
@@ -23,11 +44,19 @@ services:
     environment:
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set JWT_SECRET_KEY in your .env file}
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in your .env file}
+      ACCESS_TOKEN_MINUTES: ${ACCESS_TOKEN_MINUTES:-30}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      AUTO_CREATE_TABLES: ${AUTO_CREATE_TABLES:-false}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
     depends_on:
       db:
         condition: service_healthy
 
-  
   project-task-service:
     build:
       context: .
@@ -38,6 +67,16 @@ services:
     restart: unless-stopped
     environment:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in your .env file}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set JWT_SECRET_KEY in your .env file}
+      SERVICE_API_KEY: ${SERVICE_API_KEY:-}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      AUTO_CREATE_TABLES: ${AUTO_CREATE_TABLES:-false}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
     depends_on:
       db:
         condition: service_healthy
@@ -51,14 +90,23 @@ services:
       - "8003:8000"
     environment:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in your .env file}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set JWT_SECRET_KEY in your .env file}
+      SERVICE_API_KEY: ${SERVICE_API_KEY:-}
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      AUTO_CREATE_TABLES: ${AUTO_CREATE_TABLES:-false}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 10s
+      timeout: 8s
+      retries: 8
+      start_period: 15s
     depends_on:
       db:
         condition: service_healthy
       kafka:
-        condition: service_started
+        condition: service_healthy
     restart: unless-stopped
-
 
   background-job-worker:
     build:
@@ -69,11 +117,16 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in your .env file}
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      AUTH_SERVICE_URL: http://auth-service:8000
+      PROJECT_TASK_SERVICE_URL: http://project-task-service:8000
+      BACKGROUND_JOB_SERVICE_URL: http://background-job-service:8000
+      NOTIFICATION_SERVICE_URL: http://notification-service:8000
+      INTEGRATION_SERVICE_URL: http://integration-service:8000
     depends_on:
       db:
         condition: service_healthy
       kafka:
-        condition: service_started
+        condition: service_healthy
     restart: unless-stopped
 
   background-job-scheduler:
@@ -85,11 +138,13 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in your .env file}
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      STALE_JOB_TIMEOUT_SECONDS: ${STALE_JOB_TIMEOUT_SECONDS:-300}
+      SCHEDULER_POLL_SECONDS: ${SCHEDULER_POLL_SECONDS:-2}
     depends_on:
       db:
         condition: service_healthy
       kafka:
-        condition: service_started
+        condition: service_healthy
     restart: unless-stopped
 
   notification-service:
@@ -101,16 +156,29 @@ services:
       - "8007:8000"
     environment:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in your .env file}
-      SMTP_HOST: ${SMTP_HOST}
-      SMTP_PORT: ${SMTP_PORT}
-      SMTP_USER: ${SMTP_USER}
-      SMTP_PASSWORD: ${SMTP_PASSWORD}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set JWT_SECRET_KEY in your .env file}
+      SERVICE_API_KEY: ${SERVICE_API_KEY:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_USE_TLS: ${SMTP_USE_TLS:-true}
+      SMTP_USE_SSL: ${SMTP_USE_SSL:-false}
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      AUTO_CREATE_TABLES: ${AUTO_CREATE_TABLES:-false}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 10s
+      timeout: 8s
+      retries: 8
+      start_period: 15s
     depends_on:
       db:
         condition: service_healthy
       kafka:
-        condition: service_started
+        condition: service_healthy
     restart: unless-stopped
 
   integration-service:
@@ -122,22 +190,32 @@ services:
       - "8008:8000"
     environment:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in your .env file}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set JWT_SECRET_KEY in your .env file}
+      SERVICE_API_KEY: ${SERVICE_API_KEY:-}
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       INTEGRATION_ENCRYPTION_KEY: ${INTEGRATION_ENCRYPTION_KEY:?Set INTEGRATION_ENCRYPTION_KEY in your .env file}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      AUTO_CREATE_TABLES: ${AUTO_CREATE_TABLES:-false}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 10s
+      timeout: 8s
+      retries: 8
+      start_period: 15s
     depends_on:
       db:
         condition: service_healthy
       kafka:
-        condition: service_started
+        condition: service_healthy
     restart: unless-stopped
 
   db:
     image: postgres:17
     container_name: self-heal-postgres
     environment:
-      POSTGRES_DB: ${POSTGRES_DB}
-      POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in your .env file}
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in your .env file}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in your .env file}
     ports:
       - "5432:5432"
     volumes:
@@ -150,7 +228,6 @@ services:
       retries: 10
       start_period: 10s
 
-  
   redis:
     image: redis:7-alpine
     container_name: self-heal-redis
@@ -159,10 +236,14 @@ services:
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
       - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
     restart: unless-stopped
 
-  
-  
   kafka:
     image: apache/kafka:4.1.1
     container_name: self-heal-kafka
@@ -183,9 +264,13 @@ services:
       KAFKA_NUM_PARTITIONS: 3
     volumes:
       - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 30s
     restart: unless-stopped
-
-
 volumes:
   postgres_data:
   redis_data:

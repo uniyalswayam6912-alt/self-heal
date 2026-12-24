@@ -1,31 +1,48 @@
-import httpx
 import time
-from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+
+import httpx
+
+
+def _get_header_case_insensitive(headers: dict, name: str) -> str | None:
+    target = name.lower()
+    for key, value in headers.items():
+        if key.lower() == target:
+            return value
+    return None
+
 
 def get_retry_delay(headers: dict, default_delay: int = 2) -> int:
-    retry_after = headers.get("Retry-After")
+    retry_after = _get_header_case_insensitive(headers, "Retry-After")
 
     if not retry_after:
         return default_delay
 
     try:
-        return max(0, int(retry_after))
+        return max(0, int(str(retry_after).strip()))
     except ValueError:
         try:
-            retry_date = parsedate_to_datetime(retry_after)
+            retry_date = parsedate_to_datetime(str(retry_after).strip())
 
             if retry_date.tzinfo is None:
                 retry_date = retry_date.replace(tzinfo=timezone.utc)
 
-            delay = (
-                retry_date - datetime.now(timezone.utc)
-            ).total_seconds()
-
+            delay = (retry_date - datetime.now(timezone.utc)).total_seconds()
             return max(0, int(delay))
 
         except (TypeError, ValueError, OverflowError):
             return default_delay
+
+
+def _build_target_url(base_url: str, endpoint: str) -> str:
+    cleaned_endpoint = endpoint.strip()
+    if cleaned_endpoint.startswith(("http://", "https://", "//")):
+        raise ValueError("Endpoint must be a relative path")
+    if not cleaned_endpoint:
+        return base_url.rstrip("/")
+    return f"{base_url.rstrip('/')}/{cleaned_endpoint.lstrip('/')}"
+
 
 def send_api_request_with_retry(
     base_url: str,
@@ -37,8 +54,8 @@ def send_api_request_with_retry(
     timeout: float = 10.0,
     max_retries: int = 3,
 ):
+    response = None
     for attempt in range(max_retries + 1):
-
         try:
             response = send_api_request(
                 base_url=base_url,
@@ -66,7 +83,6 @@ def send_api_request_with_retry(
             time.sleep(2 ** (attempt + 1))
             continue
 
-
         if response["status_code"] != 429:
             response["retry_count"] = attempt
             return response
@@ -80,6 +96,7 @@ def send_api_request_with_retry(
 
     return response
 
+
 def send_api_request(
     base_url: str,
     method: str,
@@ -89,8 +106,7 @@ def send_api_request(
     params: dict | None = None,
     timeout: float = 10.0,
 ):
-    url = f"{base_url.rstrip('/')}/{endpoint.lstrip('/')}"
-
+    url = _build_target_url(base_url, endpoint)
     start_time = time.perf_counter()
 
     with httpx.Client(timeout=timeout) as client:
@@ -102,9 +118,7 @@ def send_api_request(
             json=payload,
         )
 
-    response_time_ms = (
-        time.perf_counter() - start_time
-    ) * 1000
+    response_time_ms = (time.perf_counter() - start_time) * 1000
 
     try:
         response_data = response.json()

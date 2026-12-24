@@ -1,0 +1,55 @@
+import os
+import tempfile
+
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import create_engine, inspect
+
+
+def test_alembic_upgrade_downgrade_cycle(monkeypatch):
+    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp.close()
+    db_url = f"sqlite:///{tmp.name.replace(os.sep, '/')}"
+
+    try:
+        monkeypatch.setenv("DATABASE_URL", db_url)
+        cfg = Config("alembic.ini")
+        cfg.set_main_option("sqlalchemy.url", db_url)
+
+        command.upgrade(cfg, "head")
+
+        engine = create_engine(db_url)
+        inspector = inspect(engine)
+        tables = set(inspector.get_table_names())
+        assert {
+            "users",
+            "projects",
+            "tasks",
+            "jobs",
+            "notifications",
+            "integrations",
+            "integration_logs",
+        }.issubset(tables)
+
+        assert "owner_id" in {c["name"] for c in inspector.get_columns("projects")}
+        assert "owner_id" in {c["name"] for c in inspector.get_columns("jobs")}
+        assert "source_service" in {c["name"] for c in inspector.get_columns("jobs")}
+        assert "retry_count" in {c["name"] for c in inspector.get_columns("jobs")}
+        assert "event_id" in {c["name"] for c in inspector.get_columns("notifications")}
+        assert "owner_id" in {c["name"] for c in inspector.get_columns("integrations")}
+        engine.dispose()
+
+        command.downgrade(cfg, "base")
+
+        engine = create_engine(db_url)
+        tables_after_down = set(inspect(engine).get_table_names())
+        assert "users" not in tables_after_down
+        assert "jobs" not in tables_after_down
+        engine.dispose()
+
+        command.upgrade(cfg, "head")
+    finally:
+        try:
+            os.unlink(tmp.name)
+        except OSError:
+            pass

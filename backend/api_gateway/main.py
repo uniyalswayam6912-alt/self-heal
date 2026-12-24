@@ -1,22 +1,38 @@
+import os
+from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
-from fastapi.responses import Response
 import httpx
-
-app = FastAPI(
-    title="Self-Heal API Gateway",
-    version="0.1.0",
-)
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, Response
 
 SERVICE_URLS = {
-    "auth": "http://auth-service:8000",
-    "projects": "http://project-task-service:8000",
-    "jobs": "http://background-job-service:8000",
-    "workflows": "http://127.0.0.1:8004",
-    "notifications": "http://127.0.0.1:8005",
-    "reports": "http://127.0.0.1:8006",
-    "integrations": "http://127.0.0.1:8007",
+    "auth": os.getenv("AUTH_SERVICE_URL", "http://auth-service:8000").rstrip("/"),
+    "projects": os.getenv("PROJECT_TASK_SERVICE_URL", "http://project-task-service:8000").rstrip("/"),
+    "jobs": os.getenv("BACKGROUND_JOB_SERVICE_URL", "http://background-job-service:8000").rstrip("/"),
+    "notifications": os.getenv("NOTIFICATION_SERVICE_URL", "http://notification-service:8000").rstrip("/"),
+    "integrations": os.getenv("INTEGRATION_SERVICE_URL", "http://integration-service:8000").rstrip("/"),
 }
+
+# Maps gateway prefix -> upstream root prefixes that should NOT have the gateway prefix prepended twice.
+# This preserves backward compatibility for callers using /projects/projects as well as /projects.
+DIRECT_SUBPATHS = {
+    "auth": {"health", "register", "login", "me"},
+    "projects": {"health", "projects", "tasks"},
+    "jobs": {"health", "jobs"},
+    "notifications": {"health", "notifications"},
+    "integrations": {"health", "integrations", "webhooks"},
+}
+
+DEFAULT_ROOT_PATHS = {
+    "auth": "",
+    "projects": "projects",
+    "jobs": "jobs",
+    "notifications": "notifications",
+    "integrations": "integrations",
+}
+
+GATEWAY_TIMEOUT_SECONDS = float(os.getenv("GATEWAY_TIMEOUT_SECONDS", "15.0"))
 
 FORWARDED_METHODS = [
     "GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"
@@ -36,11 +52,65 @@ HOP_BY_HOP_HEADERS = {
 }
 
 
+def get_allowed_origins() -> list[str]:
+    raw = os.getenv("ALLOWED_ORIGINS", "")
+    return [origin.strip() for origin in raw.split(",") if origin.strip()]
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.http_client = httpx.AsyncClient(
+        timeout=GATEWAY_TIMEOUT_SECONDS,
+        follow_redirects=False,
+    )
+    try:
+        yield
+    finally:
+        await app.state.http_client.aclose()
+
+
+app = FastAPI(
+    title="Self-Heal API Gateway",
+    version="0.2.0",
+    lifespan=lifespan,
+)
+
+allowed_origins = get_allowed_origins()
+if allowed_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=allowed_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+
+def resolve_target_path(service: str, path: str) -> str:
+    clean_path = path.lstrip("/")
+
+    if not clean_path:
+        return DEFAULT_ROOT_PATHS.get(service, "")
+
+    if service == "auth":
+        return clean_path
+
+    first_segment = clean_path.split("/", 1)[0]
+    if first_segment in DIRECT_SUBPATHS.get(service, set()):
+        return clean_path
+
+    default_root = DEFAULT_ROOT_PATHS.get(service, "")
+    if default_root:
+        return f"{default_root}/{clean_path}"
+    return clean_path
+
+
 @app.get("/health")
 def health_check():
     return {
         "service": "api-gateway",
         "status": "healthy",
+        "routes": list(SERVICE_URLS.keys()),
     }
 
 
@@ -48,16 +118,20 @@ async def forward_request(
     service: str,
     path: str,
     request: Request,
-):
+) -> Response:
     service_url = SERVICE_URLS.get(service)
 
     if service_url is None:
-        return {
-            "error": "Unknown service",
-            "service": service,
-        }
+        return JSONResponse(
+            status_code=404,
+            content={
+                "detail": "Unknown service",
+                "service": service,
+            },
+        )
 
-    target_url = f"{service_url}/{path}"
+    target_path = resolve_target_path(service, path)
+    target_url = f"{service_url}/{target_path}" if target_path else service_url
 
     headers = {
         key: value
@@ -66,34 +140,53 @@ async def forward_request(
         and key.lower() != "host"
     }
 
+    client: httpx.AsyncClient | None = getattr(request.app.state, "http_client", None)
+    body = await request.body()
+
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        if client is not None:
             upstream_response = await client.request(
                 method=request.method,
                 url=target_url,
                 params=request.query_params,
-                content=await request.body(),
+                content=body,
                 headers=headers,
             )
+        else:
+            async with httpx.AsyncClient(
+                timeout=GATEWAY_TIMEOUT_SECONDS,
+                follow_redirects=False,
+            ) as temp_client:
+                upstream_response = await temp_client.request(
+                    method=request.method,
+                    url=target_url,
+                    params=request.query_params,
+                    content=body,
+                    headers=headers,
+                )
 
-    except httpx.RequestError:
-        return Response(
-            content='{"detail":"Downstream service unavailable"}',
-            status_code=502,
-            media_type="application/json",
+    except httpx.TimeoutException:
+        return JSONResponse(
+            status_code=504,
+            content={"detail": "Downstream service timed out"},
         )
 
-    response_headers = {
-        key: value
-        for key, value in upstream_response.headers.items()
-        if key.lower() not in HOP_BY_HOP_HEADERS
-    }
+    except httpx.RequestError:
+        return JSONResponse(
+            status_code=502,
+            content={"detail": "Downstream service unavailable"},
+        )
 
-    return Response(
+    response = Response(
         content=upstream_response.content,
         status_code=upstream_response.status_code,
-        headers=response_headers,
     )
+
+    for key, value in upstream_response.headers.multi_items():
+        if key.lower() not in HOP_BY_HOP_HEADERS:
+            response.headers.append(key, value)
+
+    return response
 
 
 @app.api_route(
