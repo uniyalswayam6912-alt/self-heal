@@ -11,10 +11,14 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from backend.observability.health import build_readiness_payload, check_postgres, check_redis
+from backend.observability.logging import RequestLoggingMiddleware, configure_logging
+from backend.observability.metrics import MetricsMiddleware, build_metrics_response
 from backend.project_task_service.auth import AuthContext, get_auth_context
 from backend.project_task_service.database import Base, SessionLocal, engine
 from backend.project_task_service.models import Project, Task
 
+configure_logging("project-task-service")
 logger = logging.getLogger(__name__)
 
 
@@ -45,6 +49,9 @@ if allowed_origins:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+app.add_middleware(MetricsMiddleware, service_name="project-task-service")
+app.add_middleware(RequestLoggingMiddleware, service_name="project-task-service")
 
 
 def get_db():
@@ -90,6 +97,30 @@ def health_check(db: Session = Depends(get_db)):
         "status": "healthy",
         "dependencies": {"database": "healthy"},
     }
+
+
+@app.get("/health/live")
+def liveness_check():
+    return {"service": "project-task-service", "status": "alive"}
+
+
+@app.get("/health/ready")
+def readiness_check():
+    ready, payload = build_readiness_payload(
+        "project-task-service",
+        {
+            "database": lambda: check_postgres(SessionLocal),
+            "redis": check_redis,
+        },
+    )
+    if not ready:
+        return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content=payload)
+    return payload
+
+
+@app.get("/metrics")
+def metrics():
+    return build_metrics_response("project-task-service")
 
 
 class ProjectCreate(BaseModel):

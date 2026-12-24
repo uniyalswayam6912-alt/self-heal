@@ -8,12 +8,10 @@ from sqlalchemy import select
 from backend.background_job_service.database import SessionLocal
 from backend.background_job_service.messaging import enqueue_job, publish_job_event
 from backend.background_job_service.models import Job
+from backend.observability.health import record_worker_heartbeat
+from backend.observability.logging import configure_logging
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
-)
-
+configure_logging("background-job-scheduler")
 logger = logging.getLogger(__name__)
 
 STALE_JOB_TIMEOUT_SECONDS = int(os.getenv("STALE_JOB_TIMEOUT_SECONDS", "300"))
@@ -115,6 +113,7 @@ def recover_stale_jobs(
 def run_scheduler():
     logger.info("Background job scheduler started")
     while True:
+        record_worker_heartbeat("background-job-scheduler", ttl_seconds=30)
         enqueue_due_retries()
         recover_stale_jobs()
         time.sleep(SCHEDULER_POLL_SECONDS)

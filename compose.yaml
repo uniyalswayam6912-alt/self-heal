@@ -14,8 +14,9 @@ services:
       INTEGRATION_SERVICE_URL: http://integration-service:8000
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
       GATEWAY_TIMEOUT_SECONDS: ${GATEWAY_TIMEOUT_SECONDS:-15}
+      REDIS_URL: redis://redis:6379/0
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=3)"]
       interval: 10s
       timeout: 5s
       retries: 6
@@ -47,14 +48,17 @@ services:
       ACCESS_TOKEN_MINUTES: ${ACCESS_TOKEN_MINUTES:-30}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
       AUTO_CREATE_TABLES: ${AUTO_CREATE_TABLES:-false}
+      REDIS_URL: redis://redis:6379/0
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3)"]
       interval: 10s
       timeout: 5s
       retries: 6
       start_period: 10s
     depends_on:
       db:
+        condition: service_healthy
+      redis:
         condition: service_healthy
 
   project-task-service:
@@ -71,14 +75,17 @@ services:
       SERVICE_API_KEY: ${SERVICE_API_KEY:-}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
       AUTO_CREATE_TABLES: ${AUTO_CREATE_TABLES:-false}
+      REDIS_URL: redis://redis:6379/0
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3)"]
       interval: 10s
       timeout: 5s
       retries: 6
       start_period: 10s
     depends_on:
       db:
+        condition: service_healthy
+      redis:
         condition: service_healthy
 
   background-job-service:
@@ -95,14 +102,17 @@ services:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
       AUTO_CREATE_TABLES: ${AUTO_CREATE_TABLES:-false}
+      REDIS_URL: redis://redis:6379/0
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=5)"]
       interval: 10s
       timeout: 8s
       retries: 8
       start_period: 15s
     depends_on:
       db:
+        condition: service_healthy
+      redis:
         condition: service_healthy
       kafka:
         condition: service_healthy
@@ -117,6 +127,7 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in your .env file}
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      REDIS_URL: redis://redis:6379/0
       AUTH_SERVICE_URL: http://auth-service:8000
       PROJECT_TASK_SERVICE_URL: http://project-task-service:8000
       BACKGROUND_JOB_SERVICE_URL: http://background-job-service:8000
@@ -124,6 +135,8 @@ services:
       INTEGRATION_SERVICE_URL: http://integration-service:8000
     depends_on:
       db:
+        condition: service_healthy
+      redis:
         condition: service_healthy
       kafka:
         condition: service_healthy
@@ -138,10 +151,13 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in your .env file}
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      REDIS_URL: redis://redis:6379/0
       STALE_JOB_TIMEOUT_SECONDS: ${STALE_JOB_TIMEOUT_SECONDS:-300}
       SCHEDULER_POLL_SECONDS: ${SCHEDULER_POLL_SECONDS:-2}
     depends_on:
       db:
+        condition: service_healthy
+      redis:
         condition: service_healthy
       kafka:
         condition: service_healthy
@@ -168,14 +184,17 @@ services:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
       AUTO_CREATE_TABLES: ${AUTO_CREATE_TABLES:-false}
+      REDIS_URL: redis://redis:6379/0
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=5)"]
       interval: 10s
       timeout: 8s
       retries: 8
       start_period: 15s
     depends_on:
       db:
+        condition: service_healthy
+      redis:
         condition: service_healthy
       kafka:
         condition: service_healthy
@@ -196,14 +215,17 @@ services:
       INTEGRATION_ENCRYPTION_KEY: ${INTEGRATION_ENCRYPTION_KEY:?Set INTEGRATION_ENCRYPTION_KEY in your .env file}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
       AUTO_CREATE_TABLES: ${AUTO_CREATE_TABLES:-false}
+      REDIS_URL: redis://redis:6379/0
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=5)"]
       interval: 10s
       timeout: 8s
       retries: 8
       start_period: 15s
     depends_on:
       db:
+        condition: service_healthy
+      redis:
         condition: service_healthy
       kafka:
         condition: service_healthy
@@ -271,7 +293,62 @@ services:
       retries: 12
       start_period: 30s
     restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    container_name: self-heal-prometheus
+    ports:
+      - "9090:9090"
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--web.enable-lifecycle"
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/prometheus/alert_rules.yml:/etc/prometheus/alert_rules.yml:ro
+      - prometheus_data:/prometheus
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:9090/-/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    depends_on:
+      - api-gateway
+      - auth-service
+      - project-task-service
+      - background-job-service
+      - notification-service
+      - integration-service
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.6.0
+    container_name: self-heal-grafana
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    restart: unless-stopped
+
 volumes:
   postgres_data:
   redis_data:
   kafka_data:
+  prometheus_data:
+  grafana_data:

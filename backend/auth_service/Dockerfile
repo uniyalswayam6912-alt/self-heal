@@ -7,6 +7,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY backend/auth_service/ ./backend/auth_service/
+COPY backend/observability/ ./backend/observability/
 
 EXPOSE 8000
 

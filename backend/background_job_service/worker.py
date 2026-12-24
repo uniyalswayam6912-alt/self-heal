@@ -13,12 +13,14 @@ from backend.background_job_service.messaging import (
     publish_job_event,
 )
 from backend.background_job_service.models import Job
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
+from backend.observability.health import record_worker_heartbeat
+from backend.observability.logging import configure_logging
+from backend.observability.metrics import (
+    BACKGROUND_JOB_DURATION_SECONDS,
+    BACKGROUND_JOBS_TOTAL,
 )
 
+configure_logging("background-job-worker")
 logger = logging.getLogger(__name__)
 
 
@@ -76,6 +78,7 @@ def process_job(job_id: int, session_factory=SessionLocal) -> str:
         logger.info("Job %s (%s) is now in progress", job.id, job.job_type)
         _safe_publish_event("job.started", job.id, {"job_type": job.job_type})
 
+        start_time = time.perf_counter()
         input_data = _parse_input_data(job.input_data)
         execution_result = execute_job(job, input_data, db)
 
@@ -85,6 +88,10 @@ def process_job(job_id: int, session_factory=SessionLocal) -> str:
         job.next_retry_at = None
         db.commit()
 
+        BACKGROUND_JOB_DURATION_SECONDS.labels(job_type=job.job_type).observe(
+            time.perf_counter() - start_time
+        )
+        BACKGROUND_JOBS_TOTAL.labels(job_type=job.job_type, status="completed").inc()
         logger.info("Job %s (%s) completed successfully", job.id, job.job_type)
         _safe_publish_event("job.completed", job.id, {"job_type": job.job_type})
         return "completed"
@@ -117,6 +124,7 @@ def process_job(job_id: int, session_factory=SessionLocal) -> str:
                 job.max_retries,
                 delay,
             )
+            BACKGROUND_JOBS_TOTAL.labels(job_type=job.job_type, status="retry_scheduled").inc()
             _safe_publish_event(
                 "job.retry_scheduled",
                 job.id,
@@ -128,6 +136,7 @@ def process_job(job_id: int, session_factory=SessionLocal) -> str:
         job.next_retry_at = None
         db.commit()
 
+        BACKGROUND_JOBS_TOTAL.labels(job_type=job.job_type, status="failed").inc()
         logger.error(
             "Job %s permanently failed after %s attempt(s)",
             job.id,
@@ -156,25 +165,30 @@ def run_worker():
                 group_id="background-job-workers",
                 auto_offset_reset="earliest",
                 enable_auto_commit=False,
+                consumer_timeout_ms=5000,
                 value_deserializer=lambda value: value.decode("utf-8"),
             )
             logger.info("Background job worker connected to Kafka at %s", bootstrap_servers)
 
-            for message in consumer:
-                try:
-                    payload = json.loads(message.value)
-                    job_id = int(payload["job_id"])
-                except (ValueError, KeyError, TypeError):
-                    logger.error("Discarding malformed Kafka message at offset %s", message.offset)
-                    consumer.commit()
-                    continue
+            while True:
+                record_worker_heartbeat("background-job-worker", ttl_seconds=30)
+                records = consumer.poll(timeout_ms=2000)
+                for _tp, messages in records.items():
+                    for message in messages:
+                        try:
+                            payload = json.loads(message.value)
+                            job_id = int(payload["job_id"])
+                        except (ValueError, KeyError, TypeError):
+                            logger.error("Discarding malformed Kafka message at offset %s", message.offset)
+                            consumer.commit()
+                            continue
 
-                try:
-                    process_job(job_id)
-                    consumer.commit()
-                except Exception:
-                    logger.exception("Worker encountered an unexpected error processing job %s", job_id)
-                    time.sleep(2)
+                        try:
+                            process_job(job_id)
+                            consumer.commit()
+                        except Exception:
+                            logger.exception("Worker encountered an unexpected error processing job %s", job_id)
+                            time.sleep(2)
 
         except Exception:
             logger.exception("Worker Kafka connection failed; retrying in 5 seconds")

@@ -62,15 +62,16 @@ def init_schema():
     from backend.integration_service.models import Integration, IntegrationLog  # noqa: F401
     from backend.notification_service.database import Base as NotificationBase
     from backend.notification_service.models import Notification  # noqa: F401
+    from backend.observability.incidents import IncidentRecord, ObservabilityBase, RecoveryHistory  # noqa: F401
     from backend.project_task_service.database import Base as ProjectBase
     from backend.project_task_service.models import Project, Task  # noqa: F401
 
-    for base in (AuthBase, ProjectBase, JobBase, NotificationBase, IntegrationBase):
+    for base in (AuthBase, ProjectBase, JobBase, NotificationBase, IntegrationBase, ObservabilityBase):
         base.metadata.create_all(bind=auth_engine)
 
     yield
 
-    for base in (IntegrationBase, NotificationBase, JobBase, ProjectBase, AuthBase):
+    for base in (ObservabilityBase, IntegrationBase, NotificationBase, JobBase, ProjectBase, AuthBase):
         base.metadata.drop_all(bind=auth_engine)
     auth_engine.dispose()
     db_path = os.environ.get("SELF_HEAL_TEST_DB_PATH")
@@ -88,6 +89,8 @@ def clean_tables():
 
     with engine.begin() as conn:
         for table in (
+            "recovery_history",
+            "incident_records",
             "integration_logs",
             "integrations",
             "notifications",

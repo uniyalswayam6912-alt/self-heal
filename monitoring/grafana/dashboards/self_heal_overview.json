@@ -1,0 +1,116 @@
+{
+  "annotations": { "list": [] },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 0,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "options": { "0": { "color": "red", "text": "DOWN" }, "1": { "color": "green", "text": "UP" } }, "type": "value" }
+          ]
+        }
+      },
+      "gridPos": { "h": 5, "w": 12, "x": 0, "y": 0 },
+      "id": 1,
+      "targets": [
+        { "expr": "up{job!=\"prometheus\"}", "legendFormat": "{{ job }}", "refId": "A" }
+      ],
+      "title": "Service Health (Scrape Targets)",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 5, "w": 12, "x": 12, "y": 0 },
+      "id": 2,
+      "targets": [
+        { "expr": "sum by (service) (rate(http_requests_total[1m]))", "legendFormat": "{{ service }}", "refId": "A" }
+      ],
+      "title": "HTTP Request Rate (req/s)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 5 },
+      "id": 3,
+      "targets": [
+        { "expr": "histogram_quantile(0.95, sum by (le, service) (rate(http_request_duration_seconds_bucket[5m])))", "legendFormat": "{{ service }} p95", "refId": "A" }
+      ],
+      "title": "HTTP Response Time (p95 seconds)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 5 },
+      "id": 4,
+      "targets": [
+        { "expr": "sum by (service) (rate(http_errors_total[5m]))", "legendFormat": "{{ service }} 5xx/s", "refId": "A" }
+      ],
+      "title": "HTTP 5xx Error Rate",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 12 },
+      "id": 5,
+      "targets": [
+        { "expr": "selfheal_process_cpu_percent", "legendFormat": "{{ service }}", "refId": "A" }
+      ],
+      "title": "Service CPU Usage (%)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 12 },
+      "id": 6,
+      "targets": [
+        { "expr": "selfheal_process_memory_rss_bytes / (1024 * 1024)", "legendFormat": "{{ service }} (MiB)", "refId": "A" }
+      ],
+      "title": "Service Memory RSS (MiB)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 19 },
+      "id": 7,
+      "targets": [
+        { "expr": "sum by (job_type, status) (increase(background_jobs_total[5m]))", "legendFormat": "{{ job_type }} ({{ status }})", "refId": "A" }
+      ],
+      "title": "Background Job Activity (5m)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 19 },
+      "id": 8,
+      "targets": [
+        { "expr": "kafka_consumer_lag", "legendFormat": "{{ service }} {{ topic }} p{{ partition }}", "refId": "A" }
+      ],
+      "title": "Kafka Consumer Lag",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 19 },
+      "id": 9,
+      "targets": [
+        { "expr": "sum by (platform, success) (rate(external_api_requests_total[5m]))", "legendFormat": "{{ platform }} ok={{ success }}", "refId": "A" },
+        { "expr": "sum by (platform, reason) (rate(external_api_failures_total[5m]))", "legendFormat": "FAIL {{ platform }} ({{ reason }})", "refId": "B" }
+      ],
+      "title": "External API & Integration Failures",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "10s",
+  "schemaVersion": 39,
+  "tags": ["self-heal", "observability"],
+  "templating": { "list": [] },
+  "time": { "from": "now-15m", "to": "now" },
+  "title": "Self-Heal System Overview",
+  "uid": "self-heal-overview",
+  "version": 1
+}

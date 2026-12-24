@@ -1,0 +1,65 @@
+groups:
+  - name: self_heal_alerts
+    rules:
+      - alert: ServiceDown
+        expr: up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Service {{ $labels.job }} is down"
+          description: "Prometheus target {{ $labels.instance }} ({{ $labels.job }}) has been unreachable for more than 1 minute."
+
+      - alert: HighHttpErrorRate
+        expr: |
+          (
+            sum by (service) (rate(http_errors_total[5m]))
+            /
+            clamp_min(sum by (service) (rate(http_requests_total[5m])), 1e-9)
+          ) > 0.05
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High 5xx error rate on {{ $labels.service }}"
+          description: "Service {{ $labels.service }} 5xx error rate exceeded 5% over the last 5 minutes."
+
+      - alert: HighResponseLatency
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le, service) (rate(http_request_duration_seconds_bucket[5m]))
+          ) > 1.0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High p95 latency on {{ $labels.service }}"
+          description: "95th percentile HTTP response time for {{ $labels.service }} exceeded 1s."
+
+      - alert: HighKafkaConsumerLag
+        expr: kafka_consumer_lag > 100
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High Kafka consumer lag on {{ $labels.service }} ({{ $labels.topic }})"
+          description: "Consumer lag for {{ $labels.group_id }} on {{ $labels.topic }} partition {{ $labels.partition }} exceeded 100 messages."
+
+      - alert: ExternalAPIFailuresHigh
+        expr: sum by (service, platform) (rate(external_api_failures_total[5m])) > 0.1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "External API failures elevated for {{ $labels.platform }}"
+          description: "External API failure rate for {{ $labels.platform }} via {{ $labels.service }} exceeded 0.1/s."
+
+      - alert: BackgroundJobFailuresHigh
+        expr: sum by (job_type) (rate(background_jobs_total{status="failed"}[5m])) > 0.05
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Background job failures elevated for {{ $labels.job_type }}"
+          description: "Permanent job failure rate for {{ $labels.job_type }} exceeded 0.05/s."

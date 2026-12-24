@@ -6,6 +6,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY backend/api_gateway/ ./backend/api_gateway/
+COPY backend/observability/ ./backend/observability/
 
 EXPOSE 8000
 

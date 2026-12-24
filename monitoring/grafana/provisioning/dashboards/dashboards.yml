@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: Self-Heal Dashboards
+    orgId: 1
+    folder: Self-Heal
+    type: file
+    disableDeletion: false
+    editable: true
+    options:
+      path: /var/lib/grafana/dashboards

@@ -2,9 +2,19 @@ import os
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
+
+from backend.observability.health import build_readiness_payload, check_redis
+from backend.observability.logging import (
+    RequestLoggingMiddleware,
+    configure_logging,
+    request_id_ctx,
+)
+from backend.observability.metrics import MetricsMiddleware, build_metrics_response
+
+configure_logging("api-gateway")
 
 SERVICE_URLS = {
     "auth": os.getenv("AUTH_SERVICE_URL", "http://auth-service:8000").rstrip("/"),
@@ -85,6 +95,9 @@ if allowed_origins:
         allow_headers=["*"],
     )
 
+app.add_middleware(MetricsMiddleware, service_name="api-gateway")
+app.add_middleware(RequestLoggingMiddleware, service_name="api-gateway")
+
 
 def resolve_target_path(service: str, path: str) -> str:
     clean_path = path.lstrip("/")
@@ -114,6 +127,27 @@ def health_check():
     }
 
 
+@app.get("/health/live")
+def liveness_check():
+    return {"service": "api-gateway", "status": "alive"}
+
+
+@app.get("/health/ready")
+def readiness_check():
+    ready, payload = build_readiness_payload(
+        "api-gateway",
+        {"redis": check_redis},
+    )
+    if not ready:
+        return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content=payload)
+    return payload
+
+
+@app.get("/metrics")
+def metrics():
+    return build_metrics_response("api-gateway")
+
+
 async def forward_request(
     service: str,
     path: str,
@@ -139,6 +173,9 @@ async def forward_request(
         if key.lower() not in HOP_BY_HOP_HEADERS
         and key.lower() != "host"
     }
+    req_id = request_id_ctx.get()
+    if req_id and not any(k.lower() == "x-request-id" for k in headers):
+        headers["X-Request-ID"] = req_id
 
     client: httpx.AsyncClient | None = getattr(request.app.state, "http_client", None)
     body = await request.body()

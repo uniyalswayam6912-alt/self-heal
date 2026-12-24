@@ -9,6 +9,11 @@ from sqlalchemy.orm import Session
 
 from backend.background_job_service.messaging import publish_notification_event
 from backend.background_job_service.models import Job
+from backend.observability.metrics import (
+    EXTERNAL_API_DURATION_SECONDS,
+    EXTERNAL_API_FAILURES_TOTAL,
+    EXTERNAL_API_REQUESTS_TOTAL,
+)
 
 SUPPORTED_JOB_TYPES: dict[str, str] = {
     "send_notification": "Publish a notification event (in-app and/or email) via Kafka notification-events",
@@ -129,15 +134,45 @@ def handle_integration_request(job: Job, input_data: dict, db: Session) -> dict:
         raise NonRetryableJobError("integration_request 'timeout' must be between 0 and 60 seconds")
 
     start_time = time.perf_counter()
-    with httpx.Client(timeout=timeout) as client:
-        response = client.request(
-            method=method,
-            url=target_url,
-            headers=headers,
-            params=params,
-            json=payload,
-        )
-    response_time_ms = round((time.perf_counter() - start_time) * 1000, 2)
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            response = client.request(
+                method=method,
+                url=target_url,
+                headers=headers,
+                params=params,
+                json=payload,
+            )
+    except httpx.TimeoutException:
+        EXTERNAL_API_FAILURES_TOTAL.labels(
+            service="background-job-worker", platform="external_http", reason="timeout"
+        ).inc()
+        raise
+    except httpx.RequestError:
+        EXTERNAL_API_FAILURES_TOTAL.labels(
+            service="background-job-worker", platform="external_http", reason="connection_error"
+        ).inc()
+        raise
+
+    duration_sec = time.perf_counter() - start_time
+    response_time_ms = round(duration_sec * 1000, 2)
+    is_success = 200 <= response.status_code < 400
+    EXTERNAL_API_DURATION_SECONDS.labels(
+        service="background-job-worker", platform="external_http"
+    ).observe(duration_sec)
+    EXTERNAL_API_REQUESTS_TOTAL.labels(
+        service="background-job-worker",
+        platform="external_http",
+        method=method,
+        status_code=str(response.status_code),
+        success=str(is_success).lower(),
+    ).inc()
+    if not is_success:
+        EXTERNAL_API_FAILURES_TOTAL.labels(
+            service="background-job-worker",
+            platform="external_http",
+            reason=f"http_{response.status_code}",
+        ).inc()
 
     if response.status_code in {408, 429} or response.status_code >= 500:
         raise RuntimeError(f"Transient HTTP error {response.status_code} from {method} {target_url}")

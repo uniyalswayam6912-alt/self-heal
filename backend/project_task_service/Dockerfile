@@ -6,6 +6,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY backend/project_task_service/ ./backend/project_task_service/
+COPY backend/observability/ ./backend/observability/
 
 EXPOSE 8000
 

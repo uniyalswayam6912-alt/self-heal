@@ -6,6 +6,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY backend/notification_service/ ./backend/notification_service/
+COPY backend/observability/ ./backend/observability/
 
 EXPOSE 8000
 

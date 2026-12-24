@@ -25,11 +25,17 @@ from backend.integration_service.models import Integration, IntegrationLog
 from backend.integration_service.oauth_service import refresh_oauth_token
 from backend.integration_service.security import decrypt_credential, encrypt_credential
 from backend.integration_service.webhook_service import verify_webhook_signature
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
+from backend.observability.health import build_readiness_payload, check_postgres, check_redis
+from backend.observability.logging import RequestLoggingMiddleware, configure_logging
+from backend.observability.metrics import (
+    EXTERNAL_API_DURATION_SECONDS,
+    EXTERNAL_API_FAILURES_TOTAL,
+    EXTERNAL_API_REQUESTS_TOTAL,
+    MetricsMiddleware,
+    build_metrics_response,
 )
+
+configure_logging("integration-service")
 logger = logging.getLogger(__name__)
 
 
@@ -60,6 +66,9 @@ if allowed_origins:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+app.add_middleware(MetricsMiddleware, service_name="integration-service")
+app.add_middleware(RequestLoggingMiddleware, service_name="integration-service")
 
 
 def get_db():
@@ -171,6 +180,31 @@ def health_check(db: Session = Depends(get_db)):
         )
 
     return content
+
+
+@app.get("/health/live")
+def liveness_check():
+    return {"service": "integration-service", "status": "alive"}
+
+
+@app.get("/health/ready")
+def readiness_check():
+    ready, payload = build_readiness_payload(
+        "integration-service",
+        {
+            "database": lambda: check_postgres(SessionLocal),
+            "redis": check_redis,
+            "kafka": lambda: "healthy" if is_kafka_healthy() else "unhealthy",
+        },
+    )
+    if not ready:
+        return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content=payload)
+    return payload
+
+
+@app.get("/metrics")
+def metrics():
+    return build_metrics_response("integration-service")
 
 
 @app.post(
@@ -465,12 +499,34 @@ def send_integration_request(
         integration.last_response_time_ms = response["response_time_ms"]
         integration.last_retry_count = response.get("retry_count", 0)
 
+        EXTERNAL_API_DURATION_SECONDS.labels(
+            service="integration-service",
+            platform=integration.platform,
+        ).observe(response["response_time_ms"] / 1000.0)
+        EXTERNAL_API_REQUESTS_TOTAL.labels(
+            service="integration-service",
+            platform=integration.platform,
+            method=method,
+            status_code=str(response["status_code"]),
+            success=str(response["success"]).lower(),
+        ).inc()
+
         if response["status_code"] == 429:
             integration.last_error = "External API rate limit exceeded"
             integration.last_error_at = datetime.now(timezone.utc)
+            EXTERNAL_API_FAILURES_TOTAL.labels(
+                service="integration-service",
+                platform=integration.platform,
+                reason="rate_limit",
+            ).inc()
         elif not response["success"]:
             integration.last_error = f"External API returned HTTP {response['status_code']}"
             integration.last_error_at = datetime.now(timezone.utc)
+            EXTERNAL_API_FAILURES_TOTAL.labels(
+                service="integration-service",
+                platform=integration.platform,
+                reason=f"http_{response['status_code']}",
+            ).inc()
         else:
             integration.last_error = None
             integration.last_error_at = None
@@ -498,6 +554,11 @@ def send_integration_request(
         raise HTTPException(status_code=400, detail=str(error))
 
     except httpx.TimeoutException as error:
+        EXTERNAL_API_FAILURES_TOTAL.labels(
+            service="integration-service",
+            platform=integration.platform,
+            reason="timeout",
+        ).inc()
         db.rollback()
         integration = db.get(Integration, integration_id)
         if integration is not None:
@@ -518,6 +579,11 @@ def send_integration_request(
         raise HTTPException(status_code=504, detail="External API request timed out")
 
     except httpx.RequestError as error:
+        EXTERNAL_API_FAILURES_TOTAL.labels(
+            service="integration-service",
+            platform=integration.platform,
+            reason="connection_error",
+        ).inc()
         db.rollback()
         integration = db.get(Integration, integration_id)
         if integration is not None:

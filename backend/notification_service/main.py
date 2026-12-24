@@ -24,11 +24,15 @@ from backend.notification_service.messaging import (
 )
 from backend.notification_service.models import Notification
 from backend.notification_service.retry_scheduler import retry_failed_notifications
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
+from backend.observability.health import build_readiness_payload, check_postgres, check_redis
+from backend.observability.logging import RequestLoggingMiddleware, configure_logging
+from backend.observability.metrics import (
+    MetricsMiddleware,
+    build_metrics_response,
+    update_kafka_consumer_lag,
 )
+
+configure_logging("notification-service")
 logger = logging.getLogger(__name__)
 
 
@@ -251,6 +255,8 @@ async def lifespan(app: FastAPI):
             daemon=True,
         )
         retry_thread.start()
+        app.state.listener_thread = listener_thread
+        app.state.retry_thread = retry_thread
 
     try:
         yield
@@ -273,6 +279,9 @@ if allowed_origins:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+app.add_middleware(MetricsMiddleware, service_name="notification-service")
+app.add_middleware(RequestLoggingMiddleware, service_name="notification-service")
 
 
 def get_db():
@@ -368,6 +377,49 @@ def health_check(db: Session = Depends(get_db)):
         )
 
     return content
+
+
+@app.get("/health/live")
+def liveness_check():
+    return {"service": "notification-service", "status": "alive"}
+
+
+def _check_notification_workers() -> str:
+    if os.getenv("ENABLE_NOTIFICATION_WORKERS", "true").lower() != "true":
+        return "disabled"
+    listener = getattr(app.state, "listener_thread", None)
+    retry = getattr(app.state, "retry_thread", None)
+    if listener is not None and listener.is_alive() and retry is not None and retry.is_alive():
+        return "healthy"
+    return "unhealthy"
+
+
+@app.get("/health/ready")
+def readiness_check():
+    ready, payload = build_readiness_payload(
+        "notification-service",
+        {
+            "database": lambda: check_postgres(SessionLocal),
+            "redis": check_redis,
+            "kafka": lambda: "healthy" if is_kafka_healthy() else "unhealthy",
+            "workers": _check_notification_workers,
+        },
+    )
+    if not ready:
+        return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content=payload)
+    return payload
+
+
+@app.get("/metrics")
+def metrics():
+    return build_metrics_response(
+        "notification-service",
+        extra_collector=lambda: update_kafka_consumer_lag(
+            "notification-service",
+            "notification-events",
+            "notification-service",
+        ),
+    )
 
 
 @app.post(

@@ -11,3 +11,5 @@ kafka-python
 alembic
 python-dotenv
 cryptography
+prometheus-client
+psutil

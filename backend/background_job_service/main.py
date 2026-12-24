@@ -21,7 +21,20 @@ from backend.background_job_service.messaging import (
     publish_job_event,
 )
 from backend.background_job_service.models import Job
+from backend.observability.health import (
+    build_readiness_payload,
+    check_postgres,
+    check_redis,
+    check_worker_heartbeat,
+)
+from backend.observability.logging import RequestLoggingMiddleware, configure_logging
+from backend.observability.metrics import (
+    MetricsMiddleware,
+    build_metrics_response,
+    update_kafka_consumer_lag,
+)
 
+configure_logging("background-job-service")
 logger = logging.getLogger(__name__)
 
 
@@ -52,6 +65,9 @@ if allowed_origins:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+app.add_middleware(MetricsMiddleware, service_name="background-job-service")
+app.add_middleware(RequestLoggingMiddleware, service_name="background-job-service")
 
 
 def get_db():
@@ -165,6 +181,40 @@ def health_check(db: Session = Depends(get_db)):
         )
 
     return content
+
+
+@app.get("/health/live")
+def liveness_check():
+    return {"service": "background-job-service", "status": "alive"}
+
+
+@app.get("/health/ready")
+def readiness_check():
+    ready, payload = build_readiness_payload(
+        "background-job-service",
+        {
+            "database": lambda: check_postgres(SessionLocal),
+            "redis": check_redis,
+            "kafka": lambda: "healthy" if is_kafka_healthy() else "unhealthy",
+            "worker": lambda: check_worker_heartbeat("background-job-worker"),
+            "scheduler": lambda: check_worker_heartbeat("background-job-scheduler"),
+        },
+    )
+    if not ready:
+        return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content=payload)
+    return payload
+
+
+@app.get("/metrics")
+def metrics():
+    return build_metrics_response(
+        "background-job-service",
+        extra_collector=lambda: update_kafka_consumer_lag(
+            "background-job-service",
+            "background-jobs",
+            "background-job-workers",
+        ),
+    )
 
 
 @app.get("/jobs/types")
