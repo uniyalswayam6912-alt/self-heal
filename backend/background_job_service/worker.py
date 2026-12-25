@@ -13,6 +13,7 @@ from backend.background_job_service.messaging import (
     publish_job_event,
 )
 from backend.background_job_service.models import Job
+from backend.failure_simulator.simulator import get_active_simulation
 from backend.observability.health import record_worker_heartbeat
 from backend.observability.logging import configure_logging
 from backend.observability.metrics import (
@@ -77,6 +78,10 @@ def process_job(job_id: int, session_factory=SessionLocal) -> str:
 
         logger.info("Job %s (%s) is now in progress", job.id, job.job_type)
         _safe_publish_event("job.started", job.id, {"job_type": job.job_type})
+
+        worker_sim = get_active_simulation("background-job-worker")
+        if worker_sim is not None and worker_sim.get("failure_type") == "crash":
+            raise RuntimeError("Simulated background job worker crash")
 
         start_time = time.perf_counter()
         input_data = _parse_input_data(job.input_data)
@@ -171,6 +176,19 @@ def run_worker():
             logger.info("Background job worker connected to Kafka at %s", bootstrap_servers)
 
             while True:
+                worker_sim = get_active_simulation("background-job-worker")
+                if worker_sim is not None and worker_sim.get("failure_type") == "pause":
+                    logger.warning("Background job worker paused due to active failure simulation")
+                    time.sleep(1)
+                    continue
+
+                kafka_sim = get_active_simulation("kafka")
+                if kafka_sim is not None and kafka_sim.get("failure_type") == "interrupt_consumption":
+                    logger.warning("Kafka consumption interrupted due to active failure simulation")
+                    record_worker_heartbeat("background-job-worker", ttl_seconds=30)
+                    time.sleep(1)
+                    continue
+
                 record_worker_heartbeat("background-job-worker", ttl_seconds=30)
                 records = consumer.poll(timeout_ms=2000)
                 for _tp, messages in records.items():

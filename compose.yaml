@@ -15,6 +15,9 @@ services:
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
       GATEWAY_TIMEOUT_SECONDS: ${GATEWAY_TIMEOUT_SECONDS:-15}
       REDIS_URL: redis://redis:6379/0
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in your .env file}
+      APP_ENV: ${APP_ENV:-development}
+      FAILURE_SIMULATION_ENABLED: ${FAILURE_SIMULATION_ENABLED:-false}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=3)"]
       interval: 10s
@@ -49,6 +52,8 @@ services:
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
       AUTO_CREATE_TABLES: ${AUTO_CREATE_TABLES:-false}
       REDIS_URL: redis://redis:6379/0
+      APP_ENV: ${APP_ENV:-development}
+      FAILURE_SIMULATION_ENABLED: ${FAILURE_SIMULATION_ENABLED:-false}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3)"]
       interval: 10s
@@ -76,6 +81,8 @@ services:
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
       AUTO_CREATE_TABLES: ${AUTO_CREATE_TABLES:-false}
       REDIS_URL: redis://redis:6379/0
+      APP_ENV: ${APP_ENV:-development}
+      FAILURE_SIMULATION_ENABLED: ${FAILURE_SIMULATION_ENABLED:-false}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3)"]
       interval: 10s
@@ -103,6 +110,8 @@ services:
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
       AUTO_CREATE_TABLES: ${AUTO_CREATE_TABLES:-false}
       REDIS_URL: redis://redis:6379/0
+      APP_ENV: ${APP_ENV:-development}
+      FAILURE_SIMULATION_ENABLED: ${FAILURE_SIMULATION_ENABLED:-false}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=5)"]
       interval: 10s
@@ -128,6 +137,8 @@ services:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in your .env file}
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       REDIS_URL: redis://redis:6379/0
+      APP_ENV: ${APP_ENV:-development}
+      FAILURE_SIMULATION_ENABLED: ${FAILURE_SIMULATION_ENABLED:-false}
       AUTH_SERVICE_URL: http://auth-service:8000
       PROJECT_TASK_SERVICE_URL: http://project-task-service:8000
       BACKGROUND_JOB_SERVICE_URL: http://background-job-service:8000
@@ -152,6 +163,8 @@ services:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in your .env file}
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       REDIS_URL: redis://redis:6379/0
+      APP_ENV: ${APP_ENV:-development}
+      FAILURE_SIMULATION_ENABLED: ${FAILURE_SIMULATION_ENABLED:-false}
       STALE_JOB_TIMEOUT_SECONDS: ${STALE_JOB_TIMEOUT_SECONDS:-300}
       SCHEDULER_POLL_SECONDS: ${SCHEDULER_POLL_SECONDS:-2}
     depends_on:
@@ -185,6 +198,8 @@ services:
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
       AUTO_CREATE_TABLES: ${AUTO_CREATE_TABLES:-false}
       REDIS_URL: redis://redis:6379/0
+      APP_ENV: ${APP_ENV:-development}
+      FAILURE_SIMULATION_ENABLED: ${FAILURE_SIMULATION_ENABLED:-false}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=5)"]
       interval: 10s
@@ -216,6 +231,8 @@ services:
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
       AUTO_CREATE_TABLES: ${AUTO_CREATE_TABLES:-false}
       REDIS_URL: redis://redis:6379/0
+      APP_ENV: ${APP_ENV:-development}
+      FAILURE_SIMULATION_ENABLED: ${FAILURE_SIMULATION_ENABLED:-false}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=5)"]
       interval: 10s

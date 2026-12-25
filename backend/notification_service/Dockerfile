@@ -7,6 +7,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY backend/notification_service/ ./backend/notification_service/
 COPY backend/observability/ ./backend/observability/
+COPY backend/failure_simulator/ ./backend/failure_simulator/
 
 EXPOSE 8000
 

@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from backend.auth_service.database import Base, SessionLocal, engine
 from backend.auth_service.models import User
+from backend.failure_simulator.simulator import get_active_simulation
 from backend.observability.health import build_readiness_payload, check_postgres, check_redis
 from backend.observability.logging import RequestLoggingMiddleware, configure_logging
 from backend.observability.metrics import MetricsMiddleware, build_metrics_response
@@ -57,6 +58,13 @@ app.add_middleware(RequestLoggingMiddleware, service_name="auth-service")
 
 
 def get_db():
+    pg_sim = get_active_simulation("postgres")
+    if pg_sim is not None and pg_sim.get("failure_type") == "connection_failure":
+        logger.error("Database connection blocked due to active PostgreSQL failure simulation")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database connection unavailable",
+        )
     db = SessionLocal()
     try:
         yield db

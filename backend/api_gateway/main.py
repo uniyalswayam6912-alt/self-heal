@@ -1,10 +1,21 @@
+import asyncio
 import os
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import FastAPI, Request, status
+from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, Field
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from backend.failure_simulator.simulator import (
+    get_active_simulation,
+    list_active_simulations,
+    start_simulation,
+    stop_simulation,
+)
 
 from backend.observability.health import build_readiness_payload, check_redis
 from backend.observability.logging import (
@@ -148,6 +159,64 @@ def metrics():
     return build_metrics_response("api-gateway")
 
 
+_SIM_SESSION_FACTORY = None
+
+
+def _get_sim_session_factory():
+    global _SIM_SESSION_FACTORY
+    if _SIM_SESSION_FACTORY is None:
+        db_url = os.getenv("DATABASE_URL", "").strip()
+        if db_url:
+            engine = create_engine(db_url, pool_pre_ping=True)
+            _SIM_SESSION_FACTORY = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    return _SIM_SESSION_FACTORY
+
+
+class SimulationStartRequest(BaseModel):
+    target_service: str
+    failure_type: str
+    duration_seconds: int = Field(default=30, ge=1, le=300)
+    params: dict | None = None
+
+
+class SimulationStopRequest(BaseModel):
+    target_service: str
+
+
+@app.get("/simulations")
+def get_simulations():
+    return {"active": list_active_simulations()}
+
+
+@app.post("/simulations/start")
+def start_failure_simulation(request: SimulationStartRequest):
+    try:
+        return start_simulation(
+            target_service=request.target_service,
+            failure_type=request.failure_type,
+            duration_seconds=request.duration_seconds,
+            params=request.params,
+            session_factory=_get_sim_session_factory(),
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+@app.post("/simulations/stop")
+def stop_failure_simulation(request: SimulationStopRequest):
+    try:
+        return stop_simulation(
+            target_service=request.target_service,
+            session_factory=_get_sim_session_factory(),
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
 async def forward_request(
     service: str,
     path: str,
@@ -163,6 +232,23 @@ async def forward_request(
                 "service": service,
             },
         )
+
+    sim = get_active_simulation("api-gateway")
+    if sim is not None:
+        ftype = sim.get("failure_type")
+        if ftype == "latency":
+            delay_ms = float(sim.get("params", {}).get("latency_ms", 1500))
+            await asyncio.sleep(min(max(delay_ms, 0.0) / 1000.0, 10.0))
+        elif ftype == "http_500":
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Simulated API Gateway 500 error"},
+            )
+        elif ftype == "http_503":
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "Simulated API Gateway 503 service unavailable"},
+            )
 
     target_path = resolve_target_path(service, path)
     target_url = f"{service_url}/{target_path}" if target_path else service_url

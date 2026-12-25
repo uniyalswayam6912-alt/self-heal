@@ -4,6 +4,8 @@ from email.utils import parsedate_to_datetime
 
 import httpx
 
+from backend.failure_simulator.simulator import get_active_simulation
+
 
 def _get_header_case_insensitive(headers: dict, name: str) -> str | None:
     target = name.lower()
@@ -106,6 +108,29 @@ def send_api_request(
     params: dict | None = None,
     timeout: float = 10.0,
 ):
+    sim = get_active_simulation("integration-service")
+    if sim is not None:
+        ftype = sim.get("failure_type")
+        if ftype == "timeout":
+            raise httpx.ReadTimeout("Simulated external API timeout")
+        if ftype == "http_429":
+            retry_after = str(sim.get("params", {}).get("retry_after", 0))
+            return {
+                "status_code": 429,
+                "success": False,
+                "data": {"error": "Simulated external API rate limit (429)"},
+                "headers": {"Retry-After": retry_after},
+                "response_time_ms": 5.0,
+            }
+        if ftype == "http_500":
+            return {
+                "status_code": 500,
+                "success": False,
+                "data": {"error": "Simulated external API 500 error"},
+                "headers": {},
+                "response_time_ms": 5.0,
+            }
+
     url = _build_target_url(base_url, endpoint)
     start_time = time.perf_counter()
 

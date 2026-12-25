@@ -7,12 +7,19 @@ import redis
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
+from backend.failure_simulator.simulator import get_active_simulation
+
 logger = logging.getLogger(__name__)
 
 WORKER_HEARTBEAT_PREFIX = "selfheal:worker:heartbeat:"
 
 
 def check_postgres(session_factory) -> str:
+    pg_sim = get_active_simulation("postgres")
+    if pg_sim is not None and pg_sim.get("failure_type") == "connection_failure":
+        logger.error("PostgreSQL readiness check failed due to active failure simulation")
+        return "unhealthy"
+
     db = session_factory()
     try:
         db.execute(text("SELECT 1"))

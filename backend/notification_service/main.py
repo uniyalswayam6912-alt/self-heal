@@ -24,6 +24,7 @@ from backend.notification_service.messaging import (
 )
 from backend.notification_service.models import Notification
 from backend.notification_service.retry_scheduler import retry_failed_notifications
+from backend.failure_simulator.simulator import get_active_simulation
 from backend.observability.health import build_readiness_payload, check_postgres, check_redis
 from backend.observability.logging import RequestLoggingMiddleware, configure_logging
 from backend.observability.metrics import (
@@ -179,6 +180,12 @@ def notification_event_listener(stop_event: threading.Event | None = None) -> No
             logger.info("Notification Kafka listener connected")
 
             while stop_event is None or not stop_event.is_set():
+                kafka_sim = get_active_simulation("kafka")
+                if kafka_sim is not None and kafka_sim.get("failure_type") == "interrupt_consumption":
+                    logger.warning("Notification Kafka consumption interrupted due to active failure simulation")
+                    time.sleep(1)
+                    continue
+
                 try:
                     records = consumer.poll(timeout_ms=1000)
                 except Exception:
