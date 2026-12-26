@@ -39,6 +39,9 @@ def test_alembic_upgrade_downgrade_cycle(monkeypatch):
         assert "retry_count" in {c["name"] for c in inspector.get_columns("jobs")}
         assert "event_id" in {c["name"] for c in inspector.get_columns("notifications")}
         assert "owner_id" in {c["name"] for c in inspector.get_columns("integrations")}
+        assert "attempt_number" in {c["name"] for c in inspector.get_columns("recovery_history")}
+        assert "target_resource" in {c["name"] for c in inspector.get_columns("recovery_history")}
+        assert "verification_status" in {c["name"] for c in inspector.get_columns("recovery_history")}
         engine.dispose()
 
         command.downgrade(cfg, "base")

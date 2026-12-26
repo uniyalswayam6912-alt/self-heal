@@ -1,0 +1,27 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: recovery-coordinator
+  namespace: self-heal
+  labels:
+    app: recovery-coordinator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: recovery-coordinator
+  template:
+    metadata:
+      labels:
+        app: recovery-coordinator
+    spec:
+      serviceAccountName: recovery-coordinator
+      containers:
+        - name: recovery-coordinator
+          image: self-heal-recovery-coordinator:latest
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: self-heal-config
+            - secretRef:
+                name: self-heal-secrets

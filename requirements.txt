@@ -13,3 +13,4 @@ python-dotenv
 cryptography
 prometheus-client
 psutil
+kubernetes

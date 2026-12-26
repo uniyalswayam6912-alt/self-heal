@@ -1,0 +1,32 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: recovery-coordinator
+  namespace: self-heal
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: recovery-coordinator-role
+  namespace: self-heal
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments", "deployments/scale"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: recovery-coordinator-binding
+  namespace: self-heal
+subjects:
+  - kind: ServiceAccount
+    name: recovery-coordinator
+    namespace: self-heal
+roleRef:
+  kind: Role
+  name: recovery-coordinator-role
+  apiGroup: rbac.authorization.k8s.io

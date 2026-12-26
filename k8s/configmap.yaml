@@ -1,0 +1,27 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: self-heal-config
+  namespace: self-heal
+data:
+  APP_ENV: "development"
+  FAILURE_SIMULATION_ENABLED: "false"
+  AUTO_CREATE_TABLES: "false"
+  KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+  REDIS_URL: "redis://redis:6379/0"
+  AUTH_SERVICE_URL: "http://auth-service:8000"
+  PROJECT_TASK_SERVICE_URL: "http://project-task-service:8000"
+  BACKGROUND_JOB_SERVICE_URL: "http://background-job-service:8000"
+  NOTIFICATION_SERVICE_URL: "http://notification-service:8000"
+  INTEGRATION_SERVICE_URL: "http://integration-service:8000"
+  API_GATEWAY_URL: "http://api-gateway:8000"
+  PROMETHEUS_URL: "http://prometheus:9090"
+  K8S_NAMESPACE: "self-heal"
+  GATEWAY_TIMEOUT_SECONDS: "15"
+  ACCESS_TOKEN_MINUTES: "30"
+  STALE_JOB_TIMEOUT_SECONDS: "300"
+  SCHEDULER_POLL_SECONDS: "2"
+  RECOVERY_COOLDOWN_SECONDS: "60"
+  RECOVERY_MAX_RETRIES: "3"
+  RECOVERY_TIMEOUT_SECONDS: "60"
+  RECOVERY_POLL_SECONDS: "15"

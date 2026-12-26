@@ -1,0 +1,133 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: alembic-migrate
+  namespace: self-heal
+spec:
+  backoffLimit: 4
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: alembic-migrate
+          image: self-heal-background-job-service:latest
+          imagePullPolicy: IfNotPresent
+          command: ["alembic", "upgrade", "head"]
+          envFrom:
+            - configMapRef:
+                name: self-heal-config
+            - secretRef:
+                name: self-heal-secrets
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: background-job-service
+  namespace: self-heal
+  labels:
+    app: background-job-service
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: background-job-service
+  template:
+    metadata:
+      labels:
+        app: background-job-service
+    spec:
+      containers:
+        - name: background-job-service
+          image: self-heal-background-job-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: self-heal-config
+            - secretRef:
+                name: self-heal-secrets
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: 8000
+            failureThreshold: 18
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: 8000
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: 8000
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: background-job-service
+  namespace: self-heal
+spec:
+  selector:
+    app: background-job-service
+  ports:
+    - port: 8000
+      targetPort: 8000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: background-job-worker
+  namespace: self-heal
+  labels:
+    app: background-job-worker
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: background-job-worker
+  template:
+    metadata:
+      labels:
+        app: background-job-worker
+    spec:
+      containers:
+        - name: background-job-worker
+          image: self-heal-background-job-worker:latest
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "backend.background_job_service.worker"]
+          envFrom:
+            - configMapRef:
+                name: self-heal-config
+            - secretRef:
+                name: self-heal-secrets
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: background-job-scheduler
+  namespace: self-heal
+  labels:
+    app: background-job-scheduler
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: background-job-scheduler
+  template:
+    metadata:
+      labels:
+        app: background-job-scheduler
+    spec:
+      containers:
+        - name: background-job-scheduler
+          image: self-heal-background-job-scheduler:latest
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "backend.background_job_service.scheduler"]
+          envFrom:
+            - configMapRef:
+                name: self-heal-config
+            - secretRef:
+                name: self-heal-secrets

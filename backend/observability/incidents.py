@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, String, Text, func
+from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, func
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -54,7 +54,10 @@ class RecoveryHistory(ObservabilityBase):
         index=True,
     )
     recovery_action: Mapped[str] = mapped_column(String(150), nullable=False)
+    attempt_number: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    target_resource: Mapped[str | None] = mapped_column(String(150), nullable=True)
     outcome: Mapped[str] = mapped_column(String(30), default="pending", nullable=False, index=True)
+    verification_status: Mapped[str | None] = mapped_column(String(30), nullable=True)
     details: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
