@@ -31,6 +31,7 @@ def test_alembic_upgrade_downgrade_cycle(monkeypatch):
             "integration_logs",
             "incident_records",
             "recovery_history",
+            "recovery_decision_records",
         }.issubset(tables)
 
         assert "owner_id" in {c["name"] for c in inspector.get_columns("projects")}

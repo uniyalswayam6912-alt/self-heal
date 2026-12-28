@@ -89,6 +89,7 @@ def clean_tables():
 
     with engine.begin() as conn:
         for table in (
+            "recovery_decision_records",
             "recovery_history",
             "incident_records",
             "integration_logs",

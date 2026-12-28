@@ -15,7 +15,12 @@ from backend.integration_service.database import Base as IntegrationBase
 from backend.integration_service.models import Integration, IntegrationLog  # noqa: F401
 from backend.notification_service.database import Base as NotificationBase
 from backend.notification_service.models import Notification  # noqa: F401
-from backend.observability.incidents import IncidentRecord, ObservabilityBase, RecoveryHistory  # noqa: F401
+from backend.observability.incidents import (  # noqa: F401
+    IncidentRecord,
+    ObservabilityBase,
+    RecoveryDecisionRecord,
+    RecoveryHistory,
+)
 from backend.project_task_service.database import Base as ProjectBase
 from backend.project_task_service.models import Project, Task  # noqa: F401
 

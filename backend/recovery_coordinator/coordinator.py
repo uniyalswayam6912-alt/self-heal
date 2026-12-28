@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import time
@@ -7,7 +8,11 @@ import httpx
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
-from backend.observability.incidents import IncidentRecord, RecoveryHistory
+from backend.observability.incidents import (
+    IncidentRecord,
+    RecoveryDecisionRecord,
+    RecoveryHistory,
+)
 from backend.observability.logging import configure_logging
 from backend.recovery_coordinator.k8s_client import KubernetesRecoveryClient
 from backend.recovery_coordinator.policies import (
@@ -142,7 +147,14 @@ class RecoveryCoordinator:
 
         return created_incidents
 
-    def process_incident(self, incident_id: int) -> dict:
+    def process_incident(
+        self,
+        incident_id: int,
+        approved_action: str | None = None,
+        approved_replicas: int | None = None,
+        decision_id: int | None = None,
+        approved_fingerprint: str | None = None,
+    ) -> dict:
         db = self.session_factory()
         try:
             incident = db.get(IncidentRecord, incident_id)
@@ -167,7 +179,69 @@ class RecoveryCoordinator:
             attempt_count = len(histories)
             last_attempt_at = histories[0].started_at if histories else None
 
-            action = select_recovery_action(incident.failure_type)
+            if approved_action is not None:
+                if decision_id is None or not approved_fingerprint:
+                    return {
+                        "incident_id": incident.id,
+                        "status": "denied",
+                        "reason": "approved_action requires decision_id and approved_fingerprint",
+                    }
+                record = db.get(RecoveryDecisionRecord, decision_id)
+                if record is None or record.incident_id != incident.id:
+                    return {
+                        "incident_id": incident.id,
+                        "status": "denied",
+                        "reason": "RecoveryDecisionRecord missing or does not belong to incident",
+                    }
+                if (
+                    record.approval_status != "approved"
+                    or not record.safety_approved
+                    or record.recommended_action != approved_action
+                    or record.requested_replicas != approved_replicas
+                    or record.recommendation_fingerprint != approved_fingerprint
+                    or record.approved_fingerprint != approved_fingerprint
+                ):
+                    return {
+                        "incident_id": incident.id,
+                        "status": "denied",
+                        "reason": "Decision is unapproved, safety-rejected, or mismatched",
+                    }
+
+                from backend.recovery_intelligence.evidence import OperationalEvidence
+                from backend.recovery_intelligence.recommender import RecoveryRecommendation
+                from backend.recovery_intelligence.safety import validate_recommendation
+
+                ev_dict = json.loads(record.evidence_json or "{}")
+                ev_obj = OperationalEvidence(**ev_dict)
+                rec_obj = RecoveryRecommendation(
+                    diagnosed_root_cause=record.diagnosed_root_cause,
+                    recommended_action=record.recommended_action,
+                    target_service=record.target_service,
+                    requested_replicas=record.requested_replicas,
+                    confidence=record.confidence,
+                    reasoning=record.reasoning,
+                    supporting_evidence=json.loads(record.supporting_evidence_json or "[]"),
+                    recommender_source=record.recommender_source,
+                    model_name=record.model_name,
+                    evidence_fingerprint=record.evidence_fingerprint,
+                )
+                safety = validate_recommendation(
+                    recommendation=rec_obj,
+                    evidence=ev_obj,
+                    attempt_count=attempt_count,
+                    last_attempt_at=last_attempt_at,
+                    config=self.policy_config,
+                    current_evidence_fingerprint=ev_obj.evidence_fingerprint(),
+                    incident_active=incident.status in {"open", "recovering"},
+                )
+                if not safety.approved_for_execution:
+                    return {
+                        "incident_id": incident.id,
+                        "status": "denied",
+                        "reason": "; ".join(safety.reasons),
+                    }
+
+            action = approved_action if approved_action is not None else select_recovery_action(incident.failure_type)
             requested_replicas = None
             if action == "scale_deployment":
                 current_replicas = self.k8s_client.get_deployment_replicas(incident.affected_service)
@@ -177,7 +251,7 @@ class RecoveryCoordinator:
                         "status": "denied",
                         "reason": f"Already at max_replicas ({current_replicas}/{self.policy_config.max_replicas})",
                     }
-                requested_replicas = current_replicas + 1
+                requested_replicas = approved_replicas if approved_replicas is not None else (current_replicas + 1)
 
             decision = evaluate_policy(
                 affected_service=incident.affected_service,
