@@ -111,10 +111,11 @@ def get_dashboard_user(
         )
 
     jwt_tenant = str(payload.get("tenant_id") or "").strip()[:100]
-    if jwt_tenant and x_tenant_id and x_tenant_id.strip()[:100] != jwt_tenant:
+    if not jwt_tenant:
+        jwt_tenant = "default"
+    if x_tenant_id and x_tenant_id.strip()[:100] != jwt_tenant:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cross-tenant header mismatch")
-    tenant = (jwt_tenant or (x_tenant_id or "default").strip()[:100]) or "default"
-    return DashboardUser(user_id=user_id, email=email, tenant_id=tenant)
+    return DashboardUser(user_id=user_id, email=email, tenant_id=jwt_tenant)
 
 
 class PolicyUpdateRequest(BaseModel):
@@ -174,14 +175,12 @@ def get_overview(user: DashboardUser = Depends(get_dashboard_user)):
     db = sf()
     try:
         incidents = db.scalars(
-            select(IncidentRecord).where(
-                (IncidentRecord.tenant_id == user.tenant_id) | (IncidentRecord.tenant_id.is_(None))
-            )
+            select(IncidentRecord).where(IncidentRecord.tenant_id == user.tenant_id)
         ).all()
         histories = db.scalars(
             select(RecoveryHistory)
             .join(IncidentRecord, RecoveryHistory.incident_id == IncidentRecord.id)
-            .where((IncidentRecord.tenant_id == user.tenant_id) | (IncidentRecord.tenant_id.is_(None)))
+            .where(IncidentRecord.tenant_id == user.tenant_id)
         ).all()
         anomalies = db.scalars(
             select(AnomalyFinding).where(AnomalyFinding.tenant_id == user.tenant_id)
@@ -236,7 +235,7 @@ def list_incidents(user: DashboardUser = Depends(get_dashboard_user)):
     try:
         incidents = db.scalars(
             select(IncidentRecord)
-            .where((IncidentRecord.tenant_id == user.tenant_id) | (IncidentRecord.tenant_id.is_(None)))
+            .where(IncidentRecord.tenant_id == user.tenant_id)
             .order_by(IncidentRecord.id.desc())
             .limit(50)
         ).all()
@@ -298,7 +297,7 @@ def list_decisions(user: DashboardUser = Depends(get_dashboard_user)):
     try:
         rows = db.scalars(
             select(RecoveryDecisionRecord)
-            .where((RecoveryDecisionRecord.tenant_id == user.tenant_id) | (RecoveryDecisionRecord.tenant_id.is_(None)))
+            .where(RecoveryDecisionRecord.tenant_id == user.tenant_id)
             .order_by(RecoveryDecisionRecord.id.desc())
             .limit(50)
         ).all()
@@ -347,7 +346,7 @@ def approve_dashboard_decision(
         rec = db.get(RecoveryDecisionRecord, decision_id)
         if rec is None:
             raise HTTPException(status_code=404, detail="Decision not found")
-        if rec.tenant_id and rec.tenant_id != user.tenant_id:
+        if rec.tenant_id != user.tenant_id:
             raise HTTPException(status_code=403, detail="Cross-tenant access denied")
     finally:
         db.close()
@@ -381,7 +380,7 @@ def reject_dashboard_decision(
         rec = db.get(RecoveryDecisionRecord, decision_id)
         if rec is None:
             raise HTTPException(status_code=404, detail="Decision not found")
-        if rec.tenant_id and rec.tenant_id != user.tenant_id:
+        if rec.tenant_id != user.tenant_id:
             raise HTTPException(status_code=403, detail="Cross-tenant access denied")
         if rec.execution_status != "not_executed":
             raise HTTPException(status_code=400, detail="Decision already processed")
@@ -408,7 +407,7 @@ def execute_dashboard_decision(
         rec = db.get(RecoveryDecisionRecord, decision_id)
         if rec is None:
             raise HTTPException(status_code=404, detail="Decision not found")
-        if rec.tenant_id and rec.tenant_id != user.tenant_id:
+        if rec.tenant_id != user.tenant_id:
             raise HTTPException(status_code=403, detail="Cross-tenant access denied")
         pol = db.scalar(select(AutonomyPolicyRecord).where(AutonomyPolicyRecord.tenant_id == user.tenant_id))
         if pol is not None:
@@ -497,8 +496,33 @@ def assign_dashboard_escalation(
 
 @router.post("/api/escalations/{escalation_id}/resolve")
 def resolve_dashboard_escalation(escalation_id: int, user: DashboardUser = Depends(get_dashboard_user)):
+    sf = _get_session_factory()
+    db = sf()
     try:
-        esc = resolve_escalation(escalation_id, user.tenant_id, user.email, _get_session_factory())
+        esc_row = db.get(EscalationRecord, escalation_id)
+        if esc_row is None:
+            raise HTTPException(status_code=404, detail="Escalation not found")
+        if esc_row.tenant_id != user.tenant_id:
+            raise HTTPException(status_code=403, detail="Cross-tenant access denied")
+        inc = db.get(IncidentRecord, esc_row.incident_id)
+        verified_dec = db.scalar(
+            select(RecoveryDecisionRecord)
+            .where(
+                RecoveryDecisionRecord.incident_id == esc_row.incident_id,
+                RecoveryDecisionRecord.outcome_verified.is_(True),
+            )
+            .order_by(RecoveryDecisionRecord.id.desc())
+        )
+        if (inc is None or inc.status != "resolved") and verified_dec is None:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot resolve escalation before application-level recovery is verified",
+            )
+    finally:
+        db.close()
+
+    try:
+        esc = resolve_escalation(escalation_id, user.tenant_id, user.email, sf)
         return {"id": esc.id, "status": esc.status, "resolved_by": esc.resolved_by}
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))

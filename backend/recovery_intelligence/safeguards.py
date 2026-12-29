@@ -126,10 +126,13 @@ def acquire_target_lock(
         exp = existing.expires_at if existing.expires_at.tzinfo else existing.expires_at.replace(tzinfo=timezone.utc)
         if exp > current_time:
             return False
-        # Lease expired: delete stale lock and re-acquire atomically.
-        db.execute(
+        # Lease expired: re-acquire atomically ONLY if still expired (prevents TOCTOU race).
+        res = db.execute(
             update(RecoveryTargetLock)
-            .where(RecoveryTargetLock.target_service == target_service)
+            .where(
+                RecoveryTargetLock.target_service == target_service,
+                RecoveryTargetLock.expires_at <= current_time,
+            )
             .values(
                 incident_id=incident_id,
                 authorization_id=authorization_id,
@@ -138,7 +141,7 @@ def acquire_target_lock(
             )
         )
         db.commit()
-        return True
+        return res.rowcount == 1
 
     db.add(
         RecoveryTargetLock(
@@ -178,10 +181,11 @@ def issue_authorization(
     risk_policy_version: str,
     risk_level: str,
     authorized_by: str,
+    tenant_id: str = "default",
     ttl_seconds: int | None = None,
     now: datetime | None = None,
 ) -> IssuedAuthorization:
-    """Issue a single-use, short-lived authorization token bound to exact incident/action/target/evidence."""
+    """Issue a single-use, short-lived authorization token bound to exact tenant/incident/action/target/evidence."""
     current_time = now or datetime.now(timezone.utc)
     ttl = DEFAULT_AUTH_TTL_SECONDS if ttl_seconds is None else ttl_seconds
     raw_token = secrets.token_urlsafe(32)
@@ -189,6 +193,7 @@ def issue_authorization(
         token_hash=hash_auth_token(raw_token),
         decision_id=decision_id,
         incident_id=incident_id,
+        tenant_id=(tenant_id or "default"),
         action=action,
         target_service=target_service,
         requested_replicas=requested_replicas,
@@ -218,6 +223,7 @@ def consume_authorization_atomically(
     target_service: str,
     requested_replicas: int | None,
     evidence_fingerprint: str,
+    tenant_id: str | None = None,
     now: datetime | None = None,
 ) -> tuple[bool, str, int | None]:
     """Atomically verify and consume a single-use authorization token.
@@ -243,6 +249,8 @@ def consume_authorization_atomically(
         )
         .values(status="consumed", consumed_at=current_time)
     )
+    if tenant_id is not None:
+        stmt = stmt.where(RecoveryAuthorization.tenant_id == tenant_id)
     if requested_replicas is None:
         stmt = stmt.where(RecoveryAuthorization.requested_replicas.is_(None))
     else:

@@ -360,13 +360,24 @@ def test_dashboard_decision_approve_reject_and_escalation_actions(dashboard_clie
     assert exec_res.status_code == 200
     assert exec_res.json()["outcome_verified"] is True
 
-    # Escalation acknowledge -> assign -> resolve
+    # Escalation acknowledge -> assign -> resolve blocked without verified recovery -> succeeds once verified
     assert client.post(f"/dashboard/api/escalations/{esc_id}/acknowledge", headers=headers_a).status_code == 200
     assert client.post(
         f"/dashboard/api/escalations/{esc_id}/assign",
         headers=headers_a,
         json={"assignee": "oncall@example.com"},
     ).status_code == 200
+    blocked_esc = client.post(f"/dashboard/api/escalations/{esc_id}/resolve", headers=headers_a)
+    assert blocked_esc.status_code == 409
+
+    db = db_session_factory()
+    try:
+        d1_row = db.get(RecoveryDecisionRecord, d1_id)
+        d1_row.outcome_verified = True
+        db.commit()
+    finally:
+        db.close()
+
     res_esc = client.post(f"/dashboard/api/escalations/{esc_id}/resolve", headers=headers_a)
     assert res_esc.status_code == 200
     assert res_esc.json()["status"] == "resolved"

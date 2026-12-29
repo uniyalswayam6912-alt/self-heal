@@ -329,7 +329,7 @@ def test_autonomous_executes_only_enabled_llm_pair_and_verifies_app_outcome():
             recommender=llm,
             metrics_override={"http_error_rate": 0.12},
             k8s_state_override={"replicas": 3, "ready_replicas": 2},
-            app_signals_override={},
+            app_signals_override={"db_connections_pct": 25, "postgres_healthy": True, "redis_healthy": True, "kafka_healthy": True},
             logs=["ERROR pod exited"],
             post_metrics_override={"http_error_rate": 0.0, "p95_latency_seconds": 0.1},
             post_k8s_state_override={"replicas": 3, "ready_replicas": 3},

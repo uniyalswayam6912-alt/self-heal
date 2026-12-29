@@ -155,11 +155,21 @@
       document.getElementById("login-card").classList.remove("hidden");
     }
 
+    function escHtml(val) {
+      return String(val == null ? "" : val)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
     function badge(val) {
       const v = String(val || "unknown").toLowerCase();
-      if (["ready", "healthy", "resolved", "passed", "success", "approved"].includes(v)) return `<span class="badge ok">${v}</span>`;
-      if (["open", "recovering", "acknowledged", "pending", "inconclusive"].includes(v)) return `<span class="badge warn">${v}</span>`;
-      return `<span class="badge err">${v}</span>`;
+      const safe = escHtml(v);
+      if (["ready", "healthy", "resolved", "passed", "success", "approved"].includes(v)) return `<span class="badge ok">${safe}</span>`;
+      if (["open", "recovering", "acknowledged", "pending", "inconclusive"].includes(v)) return `<span class="badge warn">${safe}</span>`;
+      return `<span class="badge err">${safe}</span>`;
     }
 
     async function refreshAll() {
@@ -200,13 +210,13 @@
       const rows = (ov.services || []).map(svc => {
         const m = svc.metrics || {};
         return `<tr>
-          <td><strong>${svc.service}</strong></td>
+          <td><strong>${escHtml(svc.service)}</strong></td>
           <td>${badge(svc.status)}</td>
-          <td>${m.cpu_percent != null ? m.cpu_percent.toFixed(1) + "%" : "-"}</td>
-          <td>${m.memory_rss_mb != null ? m.memory_rss_mb.toFixed(1) + " MiB" : "-"}</td>
-          <td>${m.p95_latency_seconds != null ? (m.p95_latency_seconds * 1000).toFixed(1) + " ms" : "-"}</td>
-          <td>${m.http_error_rate != null ? (m.http_error_rate * 100).toFixed(2) + "%" : "-"}</td>
-          <td>${m.kafka_consumer_lag != null ? m.kafka_consumer_lag : "-"}</td>
+          <td>${m.cpu_percent != null ? Number(m.cpu_percent).toFixed(1) + "%" : "-"}</td>
+          <td>${m.memory_rss_mb != null ? Number(m.memory_rss_mb).toFixed(1) + " MiB" : "-"}</td>
+          <td>${m.p95_latency_seconds != null ? (Number(m.p95_latency_seconds) * 1000).toFixed(1) + " ms" : "-"}</td>
+          <td>${m.http_error_rate != null ? (Number(m.http_error_rate) * 100).toFixed(2) + "%" : "-"}</td>
+          <td>${m.kafka_consumer_lag != null ? escHtml(m.kafka_consumer_lag) : "-"}</td>
         </tr>`;
       }).join("");
       document.getElementById("services-container").innerHTML = `<table><thead><tr><th>Service</th><th>Status</th><th>CPU</th><th>Memory</th><th>p95 Latency</th><th>Error Rate</th><th>Kafka Lag</th></tr></thead><tbody>${rows}</tbody></table>`;
@@ -215,9 +225,9 @@
     function renderIncidents(list) {
       if (!list.length) { document.getElementById("incidents-container").innerHTML = '<div class="empty">No incidents recorded.</div>'; return; }
       const rows = list.map(i => `<tr>
-        <td>#${i.id}</td><td>${i.affected_service}</td><td>${i.failure_type}</td><td>${badge(i.severity)}</td><td>${badge(i.status)}</td>
-        <td>${(i.anomalies || []).map(a => `${a.detector}:${a.type} (${a.score})`).join("<br/>") || "-"}</td>
-        <td>${(i.recovery_history || []).map(h => `#${h.attempt} ${h.action} -> ${h.outcome}`).join("<br/>") || "-"}</td>
+        <td>#${Number(i.id)}</td><td>${escHtml(i.affected_service)}</td><td>${escHtml(i.failure_type)}</td><td>${badge(i.severity)}</td><td>${badge(i.status)}</td>
+        <td>${(i.anomalies || []).map(a => `${escHtml(a.detector)}:${escHtml(a.type)} (${escHtml(a.score)})`).join("<br/>") || "-"}</td>
+        <td>${(i.recovery_history || []).map(h => `#${Number(h.attempt)} ${escHtml(h.action)} -> ${escHtml(h.outcome)}`).join("<br/>") || "-"}</td>
       </tr>`).join("");
       document.getElementById("incidents-container").innerHTML = `<table><thead><tr><th>ID</th><th>Service</th><th>Type</th><th>Severity</th><th>Status</th><th>AI/ML Anomalies</th><th>Recovery History</th></tr></thead><tbody>${rows}</tbody></table>`;
     }
@@ -225,18 +235,19 @@
     function renderDecisions(list) {
       if (!list.length) { document.getElementById("decisions-container").innerHTML = '<div class="empty">No recovery decisions yet.</div>'; return; }
       const rows = list.map(d => {
+        const safeFp = escHtml(d.recommendation_fingerprint);
         let actions = "-";
         if (d.execution_status === "not_executed" && d.safety_approved && d.approval_status === "pending") {
-          actions = `<button onclick="approveDec(${d.id}, '${d.recommendation_fingerprint}')">Approve</button><button class="danger" onclick="rejectDec(${d.id})">Reject</button>`;
+          actions = `<button onclick="approveDec(${Number(d.id)}, '${safeFp}')">Approve</button><button class="danger" onclick="rejectDec(${Number(d.id)})">Reject</button>`;
         } else if (d.execution_status === "not_executed" && d.approval_status === "approved" && AUTH_TOKENS[d.id]) {
-          actions = `<button onclick="execDec(${d.id}, '${d.recommendation_fingerprint}')">Execute</button>`;
+          actions = `<button onclick="execDec(${Number(d.id)}, '${safeFp}')">Execute</button>`;
         }
         return `<tr>
-          <td>#${d.id} (Inc #${d.incident_id})</td>
-          <td>${d.target_service}</td>
-          <td>${d.diagnosed_root_cause}<br/><small style="color:var(--muted)">${d.recommender_source}${d.model_name ? " / " + d.model_name : ""}</small></td>
-          <td><code>${d.recommended_action}</code></td>
-          <td>${badge(d.safety_approved ? "approved" : "rejected")}<br/><small>${(d.safety_reasons || []).join("; ")}</small></td>
+          <td>#${Number(d.id)} (Inc #${Number(d.incident_id)})</td>
+          <td>${escHtml(d.target_service)}</td>
+          <td>${escHtml(d.diagnosed_root_cause)}<br/><small style="color:var(--muted)">${escHtml(d.recommender_source)}${d.model_name ? " / " + escHtml(d.model_name) : ""}</small></td>
+          <td><code>${escHtml(d.recommended_action)}</code></td>
+          <td>${badge(d.safety_approved ? "approved" : "rejected")}<br/><small>${(d.safety_reasons || []).map(escHtml).join("; ")}</small></td>
           <td>${badge(d.approval_status)} / ${badge(d.execution_status)} / ${badge(d.app_verification_status || "n/a")}</td>
           <td>${actions}</td>
         </tr>`;
@@ -247,11 +258,11 @@
     function renderEscalations(list) {
       if (!list.length) { document.getElementById("escalations-container").innerHTML = '<div class="empty">No escalations.</div>'; return; }
       const rows = list.map(e => `<tr>
-        <td>#${e.id} (Inc #${e.incident_id})</td><td>${e.team}</td><td>${e.target_service}</td><td>${badge(e.severity)}</td><td>${badge(e.status)}</td>
-        <td>${e.assigned_to || "-"}</td><td>${badge(e.notification_status)}</td>
+        <td>#${Number(e.id)} (Inc #${Number(e.incident_id)})</td><td>${escHtml(e.team)}</td><td>${escHtml(e.target_service)}</td><td>${badge(e.severity)}</td><td>${badge(e.status)}</td>
+        <td>${escHtml(e.assigned_to || "-")}</td><td>${badge(e.notification_status)}</td>
         <td>
-          ${e.status === "open" ? `<button onclick="ackEsc(${e.id})">Acknowledge</button>` : ""}
-          ${e.status !== "resolved" ? `<button class="secondary" onclick="assignEsc(${e.id})">Assign</button><button onclick="resolveEsc(${e.id})">Resolve</button>` : "-"}
+          ${e.status === "open" ? `<button onclick="ackEsc(${Number(e.id)})">Acknowledge</button>` : ""}
+          ${e.status !== "resolved" ? `<button class="secondary" onclick="assignEsc(${Number(e.id)})">Assign</button><button onclick="resolveEsc(${Number(e.id)})">Resolve</button>` : "-"}
         </td>
       </tr>`).join("");
       document.getElementById("escalations-container").innerHTML = `<table><thead><tr><th>ID</th><th>Team</th><th>Service</th><th>Severity</th><th>Status</th><th>Assigned</th><th>Notify</th><th>Actions</th></tr></thead><tbody>${rows}</tbody></table>`;

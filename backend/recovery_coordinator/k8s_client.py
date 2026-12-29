@@ -47,7 +47,7 @@ class KubernetesRecoveryClient:
         logger.info("Triggered rollout restart for deployment %s/%s", self.namespace, deployment_name)
         return f"deployment/{deployment_name}"
 
-    def restart_pod(self, deployment_name: str) -> str:
+    def restart_pod(self, deployment_name: str, stale_instances: list[str] | None = None) -> str:
         self._ensure_clients()
         pods = self._core_v1.list_namespaced_pod(
             namespace=self.namespace,
@@ -56,19 +56,51 @@ class KubernetesRecoveryClient:
         if not pods.items:
             raise RuntimeError(f"No pods found for app={deployment_name} in namespace {self.namespace}")
 
-        def _pod_unhealthy_rank(pod) -> tuple[int, int]:
+        stale_set = set(stale_instances or [])
+
+        def _is_unhealthy(pod) -> tuple[bool, int]:
+            pod_name = getattr(getattr(pod, "metadata", None), "name", "")
             statuses = getattr(getattr(pod, "status", None), "container_statuses", None) or []
             unready = any(not getattr(cs, "ready", True) for cs in statuses)
             restarts = sum(int(getattr(cs, "restart_count", 0) or 0) for cs in statuses)
-            return (1 if unready else 0, restarts)
+            crashloop = any(
+                getattr(getattr(getattr(cs, "state", None), "waiting", None), "reason", "") == "CrashLoopBackOff"
+                for cs in statuses
+            )
+            stale_hb = pod_name in stale_set
+            return (unready or crashloop or restarts > 0 or stale_hb), restarts
 
-        sorted_pods = sorted(pods.items, key=_pod_unhealthy_rank, reverse=True)
-        target_pod = sorted_pods[0].metadata.name
+        unhealthy_candidates = []
+        for pod in pods.items:
+            bad, restarts = _is_unhealthy(pod)
+            if bad:
+                unhealthy_candidates.append((restarts, pod))
+
+        if not unhealthy_candidates:
+            raise RuntimeError(
+                f"No confirmed unhealthy pod found for app={deployment_name}; refusing to delete a healthy pod"
+            )
+
+        unhealthy_candidates.sort(key=lambda item: item[0], reverse=True)
+        target_pod = unhealthy_candidates[0][1].metadata.name
         self._core_v1.delete_namespaced_pod(
             name=target_pod,
             namespace=self.namespace,
         )
-        logger.info("Deleted pod %s/%s for recovery", self.namespace, target_pod)
+        logger.info("Deleted confirmed unhealthy pod %s/%s for recovery", self.namespace, target_pod)
+
+        # Wait for the old pod to disappear before verifying replacement readiness.
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            current = self._core_v1.list_namespaced_pod(
+                namespace=self.namespace,
+                label_selector=f"app={deployment_name}",
+            )
+            names = {getattr(getattr(p, "metadata", None), "name", "") for p in current.items}
+            if target_pod not in names:
+                break
+            time.sleep(1.0)
+
         return f"pod/{target_pod}"
 
     def scale_deployment(self, deployment_name: str, replicas: int) -> str:

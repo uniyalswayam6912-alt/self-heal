@@ -366,6 +366,34 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  recovery-coordinator:
+    build:
+      context: .
+      dockerfile: backend/recovery_coordinator/Dockerfile
+    container_name: self-heal-recovery-coordinator
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in your .env file}
+      REDIS_URL: redis://redis:6379/0
+      PROMETHEUS_URL: http://prometheus:9090
+      NOTIFICATION_SERVICE_URL: http://notification-service:8000
+      SERVICE_API_KEY: ${SERVICE_API_KEY:-}
+      AUTONOMY_ENABLED: ${AUTONOMY_ENABLED:-false}
+      AUTONOMOUS_ENABLED_PAIRS: ${AUTONOMOUS_ENABLED_PAIRS:-}
+      RECOVERY_KILL_SWITCH: ${RECOVERY_KILL_SWITCH:-false}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
+      APP_ENV: ${APP_ENV:-development}
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      prometheus:
+        condition: service_healthy
+      notification-service:
+        condition: service_healthy
+    restart: unless-stopped
+
 volumes:
   postgres_data:
   redis_data:

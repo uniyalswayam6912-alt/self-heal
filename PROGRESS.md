@@ -51,3 +51,9 @@
 - **Dashboard & safeguards:** `execute_dashboard_decision` enforces tenant `AutonomyPolicyRecord` (`kill_switch`, tightened `PolicyConfig`); `run_autonomous_recovery` preserves `denied`/`rejected`/`skipped` status.
 - **Tests:** Full pytest suite `84 passed in 73.69s`; `system_validation` `12/12` scenarios passed.
 - **Live LLM Evaluation:** **NOT VERIFIED** (`LLM_API_KEY` not configured in `.env`).
+
+## Final Audit Hardening (0010_audit_hardening) — Verified
+- **Worker identity & pod safety:** Per-replica worker heartbeats (`HOSTNAME`/`PID` in Redis set + TTL keys); separate `background-job-worker` vs `background-job-service` incident detection; `KubernetesRecoveryClient.restart_pod()` refuses to delete healthy pods, deletes only confirmed unready/crash-looping pods, and waits for old pod disappearance.
+- **Safety & authorization:** `0010_audit_hardening` migration adds `tenant_id` to `recovery_authorizations`, `processing_claim_owner`/`processing_claimed_at` to `incident_records`, and `notification_claimed_at`/`notification_retry_count` to `escalation_records`. Atomic expired target lock re-acquire (`expires_at <= now`), missing dependency evidence treated as unhealthy, idempotent decision reuse, and atomic escalation notification claim/retry.
+- **Dashboard & tenant isolation:** Strict JWT-only tenant identity (no header override, no `tenant_id IS NULL` leakage), tenant `AutonomyPolicyRecord` enforced at execution time, `escHtml()` XSS escaping across all dashboard tables, and escalation resolution blocked (`409`) without verified recovery.
+- **Deployment & tests:** Added `recovery-coordinator` to `compose.yaml`; `86 passed` in pytest; `alembic upgrade head` verified at `0010_audit_hardening (head)` on both Docker Compose and Kind; live Kind `KubernetesRecoveryClient` confirmed refusing healthy pod deletion and reading per-replica Redis heartbeats.

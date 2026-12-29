@@ -11,6 +11,8 @@ COPY backend/failure_simulator/ ./backend/failure_simulator/
 COPY backend/recovery_coordinator/ ./backend/recovery_coordinator/
 COPY backend/recovery_intelligence/ ./backend/recovery_intelligence/
 COPY backend/dashboard/ ./backend/dashboard/
+COPY alembic.ini ./alembic.ini
+COPY migrations/ ./migrations/
 
 EXPOSE 8000
 

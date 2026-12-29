@@ -4,11 +4,11 @@ import json
 import logging
 import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from backend.observability.incidents import (
     EscalationAuditLog,
@@ -127,15 +127,40 @@ def _dispatch_via_notification_service(
 
 
 def retry_failed_escalation_notifications(session_factory, notify_fn=None) -> int:
-    """Retry dispatching notifications for escalations whose initial delivery failed."""
+    """Atomically claim and retry dispatching notifications for pending/failed escalations."""
     dispatcher = notify_fn or _dispatch_via_notification_service
     retried_ok = 0
+    now = datetime.now(timezone.utc)
+    stale_claim_cutoff = now - timedelta(seconds=60)
     db = session_factory()
     try:
-        pending = db.scalars(
-            select(EscalationRecord).where(EscalationRecord.notification_status == "failed")
+        candidates = db.scalars(
+            select(EscalationRecord).where(
+                EscalationRecord.notification_status.in_(["pending", "failed"]),
+                EscalationRecord.status.in_(["open", "acknowledged"]),
+            )
         ).all()
-        for esc in pending:
+        for esc in candidates:
+            # Atomic lease claim to prevent duplicate concurrent notification delivery.
+            claim = db.execute(
+                update(EscalationRecord)
+                .where(
+                    EscalationRecord.id == esc.id,
+                    EscalationRecord.notification_status.in_(["pending", "failed"]),
+                    (
+                        EscalationRecord.notification_claimed_at.is_(None)
+                        | (EscalationRecord.notification_claimed_at <= stale_claim_cutoff)
+                    ),
+                )
+                .values(
+                    notification_claimed_at=now,
+                    notification_retry_count=EscalationRecord.notification_retry_count + 1,
+                )
+            )
+            db.commit()
+            if claim.rowcount != 1:
+                continue
+
             summary = json.loads(esc.summary_json or "{}")
             _, user_id, recipient_email = resolve_team_and_recipient(
                 esc.tenant_id,
@@ -145,20 +170,22 @@ def retry_failed_escalation_notifications(session_factory, notify_fn=None) -> in
             )
             title = f"[ESCALATION #{esc.id}] {esc.severity.upper()}: {esc.target_service}"
             status, ref = dispatcher(user_id, recipient_email, title, esc.summary_json)
+            db.refresh(esc)
             esc.notification_status = status
             esc.notification_reference = ref
+            esc.notification_claimed_at = None
             db.add(
                 EscalationAuditLog(
                     escalation_id=esc.id,
                     tenant_id=esc.tenant_id,
                     event_type="notification_retry",
                     actor="system",
-                    details=f"status={status} ref={ref}",
+                    details=f"status={status} ref={ref} retry={esc.notification_retry_count}",
                 )
             )
+            db.commit()
             if status == "sent":
                 retried_ok += 1
-        db.commit()
         return retried_ok
     finally:
         db.close()

@@ -36,7 +36,7 @@ Self-Heal is an AI-powered autonomous microservices self-healing platform built 
    ```
 3. Run database migrations:
    ```bash
-   docker compose run --rm api-gateway alembic upgrade head
+   docker compose run --rm -e PYTHONPATH=/app -v ./backend:/app/backend api-gateway alembic upgrade head
    ```
 4. For Kind Kubernetes deployment:
    ```bash
@@ -55,7 +55,7 @@ Self-Heal is an AI-powered autonomous microservices self-healing platform built 
   ```bash
   python -m pytest -q
   ```
-  Verified result: **84 passed**.
+  Verified result: **86 passed**.
 
 - **ML Anomaly Detection evaluation**:
   ```bash

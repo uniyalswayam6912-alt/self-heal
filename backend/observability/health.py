@@ -51,16 +51,52 @@ def check_redis() -> str:
                 pass
 
 
-def record_worker_heartbeat(worker_name: str, ttl_seconds: int = 30) -> None:
+def record_worker_heartbeat(
+    worker_name: str,
+    ttl_seconds: int = 30,
+    instance_id: str | None = None,
+) -> None:
     redis_url = os.getenv("REDIS_URL", "").strip()
     if not redis_url:
         return
+    inst = (instance_id or os.getenv("HOSTNAME") or f"pid-{os.getpid()}").strip()
     client = None
     try:
-        client = redis.from_url(redis_url, socket_connect_timeout=2, socket_timeout=2)
-        client.setex(f"{WORKER_HEARTBEAT_PREFIX}{worker_name}", ttl_seconds, str(int(time.time())))
+        client = redis.from_url(redis_url, socket_connect_timeout=2, socket_timeout=2, decode_responses=True)
+        client.sadd(f"{WORKER_HEARTBEAT_PREFIX}instances:{worker_name}", inst)
+        client.setex(f"{WORKER_HEARTBEAT_PREFIX}{worker_name}:{inst}", ttl_seconds, str(int(time.time())))
     except Exception:
-        logger.debug("Failed to record worker heartbeat for %s", worker_name, exc_info=True)
+        logger.debug("Failed to record worker heartbeat for %s:%s", worker_name, inst, exc_info=True)
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+
+def check_worker_heartbeats(worker_name: str) -> dict:
+    redis_url = os.getenv("REDIS_URL", "").strip()
+    if not redis_url:
+        return {"status": "not_configured", "healthy_workers": [], "stale_workers": []}
+    client = None
+    try:
+        client = redis.from_url(redis_url, socket_connect_timeout=2, socket_timeout=2, decode_responses=True)
+        instances = sorted(client.smembers(f"{WORKER_HEARTBEAT_PREFIX}instances:{worker_name}") or [])
+        if not instances:
+            return {"status": "unhealthy", "healthy_workers": [], "stale_workers": ["no_registered_workers"]}
+        healthy: list[str] = []
+        stale: list[str] = []
+        for inst in instances:
+            if client.get(f"{WORKER_HEARTBEAT_PREFIX}{worker_name}:{inst}") is not None:
+                healthy.append(inst)
+            else:
+                stale.append(inst)
+        status = "healthy" if (healthy and not stale) else "unhealthy"
+        return {"status": status, "healthy_workers": healthy, "stale_workers": stale}
+    except Exception:
+        logger.warning("Worker heartbeat check failed for %s", worker_name, exc_info=True)
+        return {"status": "unhealthy", "healthy_workers": [], "stale_workers": ["redis_error"]}
     finally:
         if client is not None:
             try:
@@ -70,23 +106,7 @@ def record_worker_heartbeat(worker_name: str, ttl_seconds: int = 30) -> None:
 
 
 def check_worker_heartbeat(worker_name: str) -> str:
-    redis_url = os.getenv("REDIS_URL", "").strip()
-    if not redis_url:
-        return "not_configured"
-    client = None
-    try:
-        client = redis.from_url(redis_url, socket_connect_timeout=2, socket_timeout=2)
-        val = client.get(f"{WORKER_HEARTBEAT_PREFIX}{worker_name}")
-        return "healthy" if val is not None else "unhealthy"
-    except Exception:
-        logger.warning("Worker heartbeat check failed for %s", worker_name, exc_info=True)
-        return "unhealthy"
-    finally:
-        if client is not None:
-            try:
-                client.close()
-            except Exception:
-                pass
+    return check_worker_heartbeats(worker_name)["status"]
 
 
 def build_readiness_payload(

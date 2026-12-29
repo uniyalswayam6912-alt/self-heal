@@ -8,6 +8,7 @@ import httpx
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
+from backend.observability.health import check_worker_heartbeats
 from backend.observability.incidents import (
     IncidentRecord,
     RecoveryDecisionRecord,
@@ -96,6 +97,16 @@ class RecoveryCoordinator:
                         "severity": "critical",
                         "description": f"{url} unreachable: {type(exc).__name__}",
                     })
+
+        # Separate worker replica heartbeat detection from background-job-service HTTP readiness.
+        hb = check_worker_heartbeats("background-job-worker")
+        if hb.get("status") == "unhealthy" and hb.get("stale_workers"):
+            detected.append({
+                "affected_service": "background-job-worker",
+                "failure_type": "worker_or_process_crash",
+                "severity": "high",
+                "description": f"Worker heartbeat stale/missing for: {', '.join(hb['stale_workers'])}",
+            })
 
         if not detected:
             return []
@@ -335,7 +346,7 @@ class RecoveryCoordinator:
                     "reason": decision.reason,
                 }
 
-            # Atomically consume single-use authorization token.
+            # Atomically consume single-use authorization token (bound to tenant, incident, action, target, replicas, evidence).
             auth_ok, auth_reason, auth_id = consume_authorization_atomically(
                 db=db,
                 raw_token=authorization_token,
@@ -344,6 +355,7 @@ class RecoveryCoordinator:
                 target_service=target,
                 requested_replicas=approved_replicas,
                 evidence_fingerprint=effective_ev_fp,
+                tenant_id=(incident.tenant_id or "default"),
             )
             if not auth_ok:
                 return {

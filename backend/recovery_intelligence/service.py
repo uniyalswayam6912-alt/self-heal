@@ -7,6 +7,7 @@ from sqlalchemy import select
 
 from backend.observability.incidents import (
     AnomalyFinding,
+    AutonomyPolicyRecord,
     IncidentRecord,
     RecoveryDecisionRecord,
     RecoveryHistory,
@@ -94,6 +95,24 @@ def recommend_for_incident(
         cooldown_seconds=cfg.cooldown_seconds,
         max_retries=cfg.max_retries,
     )
+
+    ev_fp = evidence.evidence_fingerprint()
+    db_check = session_factory()
+    try:
+        existing_dec = db_check.scalar(
+            select(RecoveryDecisionRecord)
+            .where(
+                RecoveryDecisionRecord.incident_id == incident_id,
+                RecoveryDecisionRecord.evidence_fingerprint == ev_fp,
+                RecoveryDecisionRecord.execution_status == "not_executed",
+                RecoveryDecisionRecord.approval_status == "pending",
+            )
+            .order_by(RecoveryDecisionRecord.id.desc())
+        )
+        if existing_dec is not None:
+            return existing_dec
+    finally:
+        db_check.close()
 
     ml_pred = None
     rule_pred = None
@@ -256,6 +275,7 @@ def approve_decision(
             risk_policy_version=risk.policy_version,
             risk_level=risk.risk_level,
             authorized_by=f"human:{actor}",
+            tenant_id=(record.tenant_id or "default"),
         )
         db.refresh(record)
         return record, issued.raw_token
@@ -518,17 +538,55 @@ def run_autonomous_recovery(
     )
 
     ev_dict = json.loads(decision.evidence_json or "{}")
-    db_conns = float((ev_dict.get("app_signals") or {}).get("db_connections_pct", 0) or 0)
-    ext_fail = float((ev_dict.get("metrics") or {}).get("external_api_failure_rate", 0) or 0)
-    deps_healthy = db_conns < 85 and ext_fail < 0.2
+    app_sig = ev_dict.get("app_signals") or {}
+    metrics_sig = ev_dict.get("metrics") or {}
+
+    # Never interpret missing dependency evidence as healthy.
+    has_dep_signal = any(
+        k in app_sig for k in ("db_connections_pct", "postgres_healthy", "redis_healthy", "kafka_healthy")
+    )
+    if not has_dep_signal:
+        deps_healthy = False
+    else:
+        db_conns = float(app_sig.get("db_connections_pct", 0) or 0)
+        ext_fail = float(metrics_sig.get("external_api_failure_rate", 0) or 0)
+        pg_ok = app_sig.get("postgres_healthy", True) not in {False, "unhealthy"}
+        redis_ok = app_sig.get("redis_healthy", True) not in {False, "unhealthy"}
+        kafka_ok = app_sig.get("kafka_healthy", True) not in {False, "unhealthy"}
+        deps_healthy = pg_ok and redis_ok and kafka_ok and db_conns < 85 and ext_fail < 0.2
+
+    # Enforce tenant-specific AutonomyPolicyRecord if configured (can tighten, never widen).
+    effective_autonomy = autonomy_enabled
+    effective_pairs = enabled_pairs
+    db_pol = session_factory()
+    try:
+        inc_row = db_pol.get(IncidentRecord, incident_id)
+        tenant_id_for_pol = (inc_row.tenant_id if inc_row and inc_row.tenant_id else "default")
+        pol = db_pol.scalar(select(AutonomyPolicyRecord).where(AutonomyPolicyRecord.tenant_id == tenant_id_for_pol))
+        if pol is not None:
+            if pol.kill_switch:
+                return {"incident_id": incident_id, "status": "escalated", "reason": "Tenant recovery kill switch is active."}
+            if effective_autonomy is None:
+                effective_autonomy = pol.autonomy_enabled
+            else:
+                effective_autonomy = bool(effective_autonomy and pol.autonomy_enabled)
+            pol_pairs = {
+                tuple(p.strip() for p in item.split(":"))
+                for item in json.loads(pol.enabled_pairs_json or "[]")
+                if len(item.split(":")) == 3
+            }
+            if pol_pairs:
+                effective_pairs = pol_pairs if effective_pairs is None else (effective_pairs & pol_pairs)
+    finally:
+        db_pol.close()
 
     risk = evaluate_risk_policy(
         fault=decision.diagnosed_root_cause,
         action=decision.recommended_action,
         target=decision.target_service,
         recommender_source=decision.recommender_source,
-        enabled_pairs=enabled_pairs,
-        autonomy_enabled=autonomy_enabled,
+        enabled_pairs=effective_pairs,
+        autonomy_enabled=effective_autonomy,
         dependencies_healthy=deps_healthy,
     )
 
@@ -587,6 +645,7 @@ def run_autonomous_recovery(
             risk_policy_version=risk.policy_version,
             risk_level=risk.risk_level,
             authorized_by=f"autonomy:{risk.policy_version}",
+            tenant_id=(r.tenant_id or "default"),
         )
     finally:
         db.close()

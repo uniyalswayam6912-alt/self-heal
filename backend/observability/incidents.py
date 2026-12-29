@@ -27,6 +27,8 @@ class IncidentRecord(ObservabilityBase):
         DateTime(timezone=True),
         nullable=True,
     )
+    processing_claim_owner: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    processing_claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
@@ -54,6 +56,7 @@ class RecoveryHistory(ObservabilityBase):
         nullable=False,
         index=True,
     )
+    tenant_id: Mapped[str] = mapped_column(String(100), nullable=False, default="default", index=True)
     recovery_action: Mapped[str] = mapped_column(String(150), nullable=False)
     attempt_number: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     target_resource: Mapped[str | None] = mapped_column(String(150), nullable=True)
@@ -85,6 +88,7 @@ class RecoveryDecisionRecord(ObservabilityBase):
         nullable=False,
         index=True,
     )
+    tenant_id: Mapped[str] = mapped_column(String(100), nullable=False, default="default", index=True)
     recovery_history_id: Mapped[int | None] = mapped_column(
         ForeignKey("recovery_history.id", ondelete="SET NULL"),
         nullable=True,
@@ -150,6 +154,7 @@ class RecoveryAuthorization(ObservabilityBase):
         nullable=False,
         index=True,
     )
+    tenant_id: Mapped[str] = mapped_column(String(100), nullable=False, default="default", index=True)
     action: Mapped[str] = mapped_column(String(100), nullable=False)
     target_service: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
     requested_replicas: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -214,6 +219,7 @@ class EscalationRecord(ObservabilityBase):
         nullable=False,
         index=True,
     )
+    tenant_id: Mapped[str] = mapped_column(String(100), nullable=False, default="default", index=True)
     decision_id: Mapped[int | None] = mapped_column(
         ForeignKey("recovery_decision_records.id", ondelete="SET NULL"),
         nullable=True,
@@ -231,6 +237,8 @@ class EscalationRecord(ObservabilityBase):
     summary_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
     notification_status: Mapped[str] = mapped_column(String(30), nullable=False, default="pending")
     notification_reference: Mapped[str | None] = mapped_column(String(150), nullable=True)
+    notification_claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    notification_retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),

@@ -1,5 +1,7 @@
 import json
 import logging
+import os
+import socket
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -23,6 +25,7 @@ from backend.observability.metrics import (
 
 configure_logging("background-job-worker")
 logger = logging.getLogger(__name__)
+WORKER_INSTANCE_ID = os.getenv("HOSTNAME") or f"{socket.gethostname()}-{os.getpid()}"
 
 
 def _safe_publish_event(event_type: str, job_id: int, extra: dict | None = None) -> None:
@@ -185,11 +188,11 @@ def run_worker():
                 kafka_sim = get_active_simulation("kafka")
                 if kafka_sim is not None and kafka_sim.get("failure_type") == "interrupt_consumption":
                     logger.warning("Kafka consumption interrupted due to active failure simulation")
-                    record_worker_heartbeat("background-job-worker", ttl_seconds=30)
+                    record_worker_heartbeat("background-job-worker", ttl_seconds=30, instance_id=WORKER_INSTANCE_ID)
                     time.sleep(1)
                     continue
 
-                record_worker_heartbeat("background-job-worker", ttl_seconds=30)
+                record_worker_heartbeat("background-job-worker", ttl_seconds=30, instance_id=WORKER_INSTANCE_ID)
                 records = consumer.poll(timeout_ms=2000)
                 for _tp, messages in records.items():
                     for message in messages:
