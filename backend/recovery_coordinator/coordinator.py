@@ -1,11 +1,12 @@
 import json
 import logging
 import os
+import socket
 import time
 from datetime import datetime, timedelta, timezone
 
 import httpx
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, select, update
 from sqlalchemy.orm import sessionmaker
 
 from backend.observability.health import check_worker_heartbeats
@@ -100,11 +101,11 @@ class RecoveryCoordinator:
 
         # Separate worker replica heartbeat detection from background-job-service HTTP readiness.
         hb = check_worker_heartbeats("background-job-worker")
-        if hb.get("status") == "unhealthy" and hb.get("stale_workers"):
+        if hb.get("status") in {"degraded", "unhealthy"} and hb.get("stale_workers"):
             detected.append({
                 "affected_service": "background-job-worker",
                 "failure_type": "worker_or_process_crash",
-                "severity": "high",
+                "severity": "high" if hb.get("healthy_workers") else "critical",
                 "description": f"Worker heartbeat stale/missing for: {', '.join(hb['stale_workers'])}",
             })
 
@@ -391,7 +392,18 @@ class RecoveryCoordinator:
                 if decision.action == "restart_deployment":
                     target_res = self.k8s_client.restart_deployment(decision.target_deployment)
                 elif decision.action == "restart_pod":
-                    target_res = self.k8s_client.restart_pod(decision.target_deployment)
+                    if decision.target_deployment == "background-job-worker":
+                        hb_state = check_worker_heartbeats("background-job-worker")
+                        try:
+                            target_res = self.k8s_client.restart_pod(
+                                decision.target_deployment,
+                                stale_instances=hb_state.get("stale_workers") or [],
+                                timeout_seconds=self.policy_config.timeout_seconds,
+                            )
+                        except TypeError:
+                            target_res = self.k8s_client.restart_pod(decision.target_deployment)
+                    else:
+                        target_res = self.k8s_client.restart_pod(decision.target_deployment)
                 elif decision.action == "scale_deployment":
                     target_res = self.k8s_client.scale_deployment(
                         decision.target_deployment,
@@ -454,11 +466,15 @@ class RecoveryCoordinator:
                     logger.warning("Failed releasing target lock for %s", locked_target, exc_info=True)
             db.close()
 
-    def run_once(self) -> list[dict]:
-        """Run one detection + Phase 5 autonomous triage/recovery cycle."""
+    def run_once(self, lease_seconds: int = 120) -> list[dict]:
+        """Run one detection + Phase 5 autonomous triage/recovery cycle with atomic incident leases."""
         from backend.recovery_intelligence.service import run_autonomous_recovery
 
         self.detect_unhealthy_services()
+        owner = os.getenv("HOSTNAME") or f"{socket.gethostname()}-{os.getpid()}"
+        now = datetime.now(timezone.utc)
+        stale_cutoff = now - timedelta(seconds=lease_seconds)
+
         db = self.session_factory()
         try:
             open_ids = db.scalars(
@@ -469,15 +485,56 @@ class RecoveryCoordinator:
         finally:
             db.close()
 
-        return [
-            run_autonomous_recovery(
-                incident_id=inc_id,
-                session_factory=self.session_factory,
-                coordinator=self,
-                prometheus_url=self.prometheus_url,
-            )
-            for inc_id in open_ids
-        ]
+        outcomes: list[dict] = []
+        for inc_id in open_ids:
+            db = self.session_factory()
+            claimed = False
+            try:
+                res = db.execute(
+                    update(IncidentRecord)
+                    .where(
+                        IncidentRecord.id == inc_id,
+                        IncidentRecord.status.in_(["open", "recovering"]),
+                        (
+                            IncidentRecord.processing_claim_owner.is_(None)
+                            | (IncidentRecord.processing_claimed_at <= stale_cutoff)
+                        ),
+                    )
+                    .values(processing_claim_owner=owner, processing_claimed_at=now)
+                )
+                db.commit()
+                claimed = res.rowcount == 1
+            finally:
+                db.close()
+
+            if not claimed:
+                continue
+
+            try:
+                outcomes.append(
+                    run_autonomous_recovery(
+                        incident_id=inc_id,
+                        session_factory=self.session_factory,
+                        coordinator=self,
+                        prometheus_url=self.prometheus_url,
+                    )
+                )
+            finally:
+                db_rel = self.session_factory()
+                try:
+                    db_rel.execute(
+                        update(IncidentRecord)
+                        .where(
+                            IncidentRecord.id == inc_id,
+                            IncidentRecord.processing_claim_owner == owner,
+                        )
+                        .values(processing_claim_owner=None, processing_claimed_at=None)
+                    )
+                    db_rel.commit()
+                finally:
+                    db_rel.close()
+
+        return outcomes
 
 
 def run_coordinator_loop() -> None:

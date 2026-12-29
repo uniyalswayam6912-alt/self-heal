@@ -186,8 +186,61 @@ def _collect_k8s_state(service: str, k8s_client=None) -> dict[str, Any]:
         return {}
 
 
+def _check_kafka_tcp() -> bool:
+    import socket
+
+    servers = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
+    for entry in servers.split(","):
+        host_port = entry.strip()
+        if not host_port:
+            continue
+        host, _, port_str = host_port.partition(":")
+        try:
+            port = int(port_str or "9092")
+            with socket.create_connection((host, port), timeout=1.5):
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def _collect_app_signals(db) -> dict[str, Any]:
+    from backend.observability.health import check_redis, check_worker_heartbeats
+
     signals: dict[str, Any] = {}
+    try:
+        db.execute(text("SELECT 1"))
+        signals["postgres_healthy"] = True
+    except Exception:
+        signals["postgres_healthy"] = False
+
+    redis_status = check_redis()
+    if redis_status != "not_configured":
+        signals["redis_healthy"] = (redis_status == "healthy")
+
+    signals["kafka_healthy"] = _check_kafka_tcp()
+
+    try:
+        conn_pct = db.execute(
+            text(
+                "SELECT (COUNT(*)::float / NULLIF(current_setting('max_connections')::float, 0)) * 100.0 "
+                "FROM pg_stat_activity"
+            )
+        ).scalar()
+        if conn_pct is not None:
+            signals["db_connections_pct"] = round(float(conn_pct), 2)
+    except Exception:
+        # Non-Postgres (e.g., SQLite in unit tests) or query error: leave absent rather than fabricating.
+        pass
+
+    try:
+        hb = check_worker_heartbeats("background-job-worker")
+        if hb.get("status") not in {"not_configured", "redis_unavailable"}:
+            signals["worker_heartbeats"] = hb
+            signals["worker_heartbeats_healthy"] = hb.get("status") == "healthy"
+    except Exception:
+        pass
+
     try:
         rows = db.execute(
             text("SELECT status, COUNT(id) FROM jobs GROUP BY status")

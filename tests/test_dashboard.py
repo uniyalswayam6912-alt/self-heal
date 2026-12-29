@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from backend.api_gateway.main import app
 from backend.auth_service.database import SessionLocal
+from backend.auth_service.models import User
 from backend.dashboard import router as dashboard_router
 from backend.observability.incidents import (
     AnomalyFinding,
@@ -38,6 +39,21 @@ def _make_token(secret: str, user_id: int = 1, email: str = "sre@example.com", t
 @pytest.fixture
 def db_session_factory():
     return SessionLocal
+
+
+def _ensure_user(db_session_factory, user_id: int, email: str, tenant_id: str | None) -> None:
+    db = db_session_factory()
+    try:
+        u = db.get(User, user_id)
+        if u is None:
+            u = User(id=user_id, email=email, hashed_password="hashed-test-password", tenant_id=tenant_id)
+            db.add(u)
+        else:
+            u.email = email
+            u.tenant_id = tenant_id
+        db.commit()
+    finally:
+        db.close()
 
 
 @pytest.fixture
@@ -157,6 +173,7 @@ def test_dashboard_overview_and_tenant_isolation(dashboard_client, db_session_fa
     finally:
         db.close()
 
+    _ensure_user(db_session_factory, 1, "sre-a@example.com", "tenant-a")
     token_a = _make_token(secret, email="sre-a@example.com", tenant_id="tenant-a")
     headers_a = {"Authorization": f"Bearer {token_a}"}
 
@@ -184,8 +201,9 @@ def test_dashboard_overview_and_tenant_isolation(dashboard_client, db_session_fa
     assert inc_res.json()["incidents"][0]["affected_service"] == "background-job-worker"
 
 
-def test_dashboard_policy_limits_enforced_and_logged(dashboard_client, caplog):
+def test_dashboard_policy_limits_enforced_and_logged(dashboard_client, db_session_factory, caplog):
     client, secret = dashboard_client
+    _ensure_user(db_session_factory, 1, "admin@example.com", "tenant-a")
     token = _make_token(secret, email="admin@example.com", tenant_id="tenant-a")
     headers = {"Authorization": f"Bearer {token}"}
 
@@ -319,8 +337,10 @@ def test_dashboard_decision_approve_reject_and_escalation_actions(dashboard_clie
     finally:
         db.close()
 
-    token_a = _make_token(secret, email="ops@example.com", tenant_id="tenant-a")
-    token_b = _make_token(secret, email="other@example.com", tenant_id="tenant-b")
+    _ensure_user(db_session_factory, 1, "ops@example.com", "tenant-a")
+    _ensure_user(db_session_factory, 2, "other@example.com", "tenant-b")
+    token_a = _make_token(secret, user_id=1, email="ops@example.com", tenant_id="tenant-a")
+    token_b = _make_token(secret, user_id=2, email="other@example.com", tenant_id="tenant-b")
     headers_a = {"Authorization": f"Bearer {token_a}"}
     headers_b = {"Authorization": f"Bearer {token_b}"}
 
@@ -381,3 +401,55 @@ def test_dashboard_decision_approve_reject_and_escalation_actions(dashboard_clie
     res_esc = client.post(f"/dashboard/api/escalations/{esc_id}/resolve", headers=headers_a)
     assert res_esc.status_code == 200
     assert res_esc.json()["status"] == "resolved"
+
+
+def test_dashboard_rejects_missing_tenant_claim(dashboard_client):
+    client, secret = dashboard_client
+    now = datetime.now(timezone.utc)
+    token_no_tenant = jwt.encode(
+        {"sub": "notenant@example.com", "user_id": 99, "iat": now, "exp": now + timedelta(minutes=30)},
+        secret,
+        algorithm="HS256",
+    )
+    res = client.get("/dashboard/api/overview", headers={"Authorization": f"Bearer {token_no_tenant}"})
+    assert res.status_code in {401, 403}
+
+
+def test_registration_ignores_client_tenant_id(db_session_factory):
+    from backend.auth_service.main import app as auth_app
+
+    auth_client = TestClient(auth_app)
+    res = auth_client.post(
+        "/register",
+        json={"email": "newuser@example.com", "password": "StrongPassword123!", "tenant_id": "tenant-admin"},
+    )
+    assert res.status_code == 201
+    db = db_session_factory()
+    try:
+        user = db.query(User).filter(User.email == "newuser@example.com").one()
+        assert user.tenant_id is None
+    finally:
+        db.close()
+
+
+def test_dashboard_fails_closed_on_missing_null_mismatch_or_db_error(dashboard_client, db_session_factory, monkeypatch):
+    client, secret = dashboard_client
+
+    # 1. User does not exist in DB -> 403
+    t_missing = _make_token(secret, user_id=9999, email="ghost@example.com", tenant_id="tenant-a")
+    assert client.get("/dashboard/api/overview", headers={"Authorization": f"Bearer {t_missing}"}).status_code == 403
+
+    # 2. User exists with NULL/empty tenant_id -> 403
+    _ensure_user(db_session_factory, 50, "nulltenant@example.com", None)
+    t_null = _make_token(secret, user_id=50, email="nulltenant@example.com", tenant_id="tenant-a")
+    assert client.get("/dashboard/api/overview", headers={"Authorization": f"Bearer {t_null}"}).status_code == 403
+
+    # 3. User DB tenant_id differs from JWT tenant_id -> 403
+    _ensure_user(db_session_factory, 51, "mismatch@example.com", "tenant-a")
+    t_mismatch = _make_token(secret, user_id=51, email="mismatch@example.com", tenant_id="tenant-b")
+    assert client.get("/dashboard/api/overview", headers={"Authorization": f"Bearer {t_mismatch}"}).status_code == 403
+
+    # 4. DB verification failure must fail closed (503), never grant access
+    monkeypatch.setattr(dashboard_router, "_get_session_factory", lambda: (_ for _ in ()).throw(RuntimeError("db down")))
+    t_valid = _make_token(secret, user_id=51, email="mismatch@example.com", tenant_id="tenant-a")
+    assert client.get("/dashboard/api/overview", headers={"Authorization": f"Bearer {t_valid}"}).status_code == 503

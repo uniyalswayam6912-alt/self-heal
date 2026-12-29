@@ -56,7 +56,6 @@ class RecoveryHistory(ObservabilityBase):
         nullable=False,
         index=True,
     )
-    tenant_id: Mapped[str] = mapped_column(String(100), nullable=False, default="default", index=True)
     recovery_action: Mapped[str] = mapped_column(String(150), nullable=False)
     attempt_number: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     target_resource: Mapped[str | None] = mapped_column(String(150), nullable=True)
@@ -88,7 +87,6 @@ class RecoveryDecisionRecord(ObservabilityBase):
         nullable=False,
         index=True,
     )
-    tenant_id: Mapped[str] = mapped_column(String(100), nullable=False, default="default", index=True)
     recovery_history_id: Mapped[int | None] = mapped_column(
         ForeignKey("recovery_history.id", ondelete="SET NULL"),
         nullable=True,

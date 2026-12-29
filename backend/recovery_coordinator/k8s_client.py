@@ -47,59 +47,109 @@ class KubernetesRecoveryClient:
         logger.info("Triggered rollout restart for deployment %s/%s", self.namespace, deployment_name)
         return f"deployment/{deployment_name}"
 
-    def restart_pod(self, deployment_name: str, stale_instances: list[str] | None = None) -> str:
+    def restart_pod(
+        self,
+        deployment_name: str,
+        stale_instances: list[str] | None = None,
+        timeout_seconds: int = 60,
+    ) -> str:
         self._ensure_clients()
+        dep = self._apps_v1.read_namespaced_deployment(
+            name=deployment_name,
+            namespace=self.namespace,
+        )
+        match_labels = (getattr(getattr(dep, "spec", None), "selector", None) and dep.spec.selector.match_labels) or {
+            "app": deployment_name
+        }
+        label_selector = ",".join(f"{k}={v}" for k, v in sorted(match_labels.items()))
+
         pods = self._core_v1.list_namespaced_pod(
             namespace=self.namespace,
-            label_selector=f"app={deployment_name}",
+            label_selector=label_selector,
         )
         if not pods.items:
-            raise RuntimeError(f"No pods found for app={deployment_name} in namespace {self.namespace}")
+            raise RuntimeError(f"No pods found for {label_selector} in namespace {self.namespace}")
 
         stale_set = set(stale_instances or [])
+        unhealthy_waiting_reasons = {
+            "CrashLoopBackOff",
+            "ImagePullBackOff",
+            "ErrImagePull",
+            "CreateContainerConfigError",
+        }
 
-        def _is_unhealthy(pod) -> tuple[bool, int]:
+        def _belongs_to_deployment(pod) -> bool:
+            meta = getattr(pod, "metadata", None)
+            pod_ns = getattr(meta, "namespace", None)
+            if pod_ns and pod_ns != self.namespace:
+                return False
+            if getattr(meta, "deletion_timestamp", None) is not None:
+                return False
+            owners = getattr(meta, "owner_references", None) or []
+            if owners:
+                return any(
+                    getattr(o, "kind", "") == "ReplicaSet"
+                    and str(getattr(o, "name", "")).startswith(f"{deployment_name}-")
+                    for o in owners
+                )
+            return True
+
+        def _is_currently_unhealthy(pod) -> bool:
             pod_name = getattr(getattr(pod, "metadata", None), "name", "")
             statuses = getattr(getattr(pod, "status", None), "container_statuses", None) or []
             unready = any(not getattr(cs, "ready", True) for cs in statuses)
-            restarts = sum(int(getattr(cs, "restart_count", 0) or 0) for cs in statuses)
-            crashloop = any(
-                getattr(getattr(getattr(cs, "state", None), "waiting", None), "reason", "") == "CrashLoopBackOff"
+            waiting_bad = any(
+                getattr(getattr(getattr(cs, "state", None), "waiting", None), "reason", "")
+                in unhealthy_waiting_reasons
+                for cs in statuses
+            )
+            terminated_bad = any(
+                getattr(getattr(getattr(cs, "state", None), "terminated", None), "exit_code", 0) not in (0, None)
                 for cs in statuses
             )
             stale_hb = pod_name in stale_set
-            return (unready or crashloop or restarts > 0 or stale_hb), restarts
+            # Historical restart_count > 0 alone is NEVER treated as current failure.
+            return unready or waiting_bad or terminated_bad or stale_hb
 
-        unhealthy_candidates = []
-        for pod in pods.items:
-            bad, restarts = _is_unhealthy(pod)
-            if bad:
-                unhealthy_candidates.append((restarts, pod))
+        owned_pods = [p for p in pods.items if _belongs_to_deployment(p)]
+        unhealthy_candidates = [p for p in owned_pods if _is_currently_unhealthy(p)]
 
         if not unhealthy_candidates:
             raise RuntimeError(
-                f"No confirmed unhealthy pod found for app={deployment_name}; refusing to delete a healthy pod"
+                f"No confirmed unhealthy pod found for {deployment_name}; refusing to delete a healthy pod"
+            )
+        if len(unhealthy_candidates) > 1:
+            raise RuntimeError(
+                f"Ambiguous pod target for {deployment_name} ({len(unhealthy_candidates)} candidates); refusing pod deletion"
             )
 
-        unhealthy_candidates.sort(key=lambda item: item[0], reverse=True)
-        target_pod = unhealthy_candidates[0][1].metadata.name
+        target_pod = unhealthy_candidates[0].metadata.name
         self._core_v1.delete_namespaced_pod(
             name=target_pod,
             namespace=self.namespace,
         )
         logger.info("Deleted confirmed unhealthy pod %s/%s for recovery", self.namespace, target_pod)
 
-        # Wait for the old pod to disappear before verifying replacement readiness.
-        deadline = time.time() + 30
+        # 1. Wait for the old pod to disappear.
+        disappeared = False
+        deadline = time.time() + min(timeout_seconds, 45)
         while time.time() < deadline:
             current = self._core_v1.list_namespaced_pod(
                 namespace=self.namespace,
-                label_selector=f"app={deployment_name}",
+                label_selector=label_selector,
             )
             names = {getattr(getattr(p, "metadata", None), "name", "") for p in current.items}
             if target_pod not in names:
+                disappeared = True
                 break
             time.sleep(1.0)
+
+        if not disappeared:
+            raise RuntimeError(f"Deleted pod {target_pod} did not disappear within timeout")
+
+        # 2. Confirm replacement pod becomes ready.
+        if not self.wait_for_deployment_ready(deployment_name, timeout_seconds=timeout_seconds):
+            raise RuntimeError(f"Replacement pod for {deployment_name} did not become ready within {timeout_seconds}s")
 
         return f"pod/{target_pod}"
 

@@ -60,11 +60,13 @@ def record_worker_heartbeat(
     if not redis_url:
         return
     inst = (instance_id or os.getenv("HOSTNAME") or f"pid-{os.getpid()}").strip()
+    now_ts = time.time()
     client = None
     try:
         client = redis.from_url(redis_url, socket_connect_timeout=2, socket_timeout=2, decode_responses=True)
-        client.sadd(f"{WORKER_HEARTBEAT_PREFIX}instances:{worker_name}", inst)
-        client.setex(f"{WORKER_HEARTBEAT_PREFIX}{worker_name}:{inst}", ttl_seconds, str(int(time.time())))
+        zkey = f"{WORKER_HEARTBEAT_PREFIX}zinstances:{worker_name}"
+        client.zadd(zkey, {inst: now_ts})
+        client.setex(f"{WORKER_HEARTBEAT_PREFIX}{worker_name}:{inst}", ttl_seconds, str(int(now_ts)))
     except Exception:
         logger.debug("Failed to record worker heartbeat for %s:%s", worker_name, inst, exc_info=True)
     finally:
@@ -75,16 +77,40 @@ def record_worker_heartbeat(
                 pass
 
 
-def check_worker_heartbeats(worker_name: str) -> dict:
+def remove_worker_heartbeat(worker_name: str, instance_id: str | None = None) -> None:
     redis_url = os.getenv("REDIS_URL", "").strip()
     if not redis_url:
-        return {"status": "not_configured", "healthy_workers": [], "stale_workers": []}
+        return
+    inst = (instance_id or os.getenv("HOSTNAME") or f"pid-{os.getpid()}").strip()
     client = None
     try:
         client = redis.from_url(redis_url, socket_connect_timeout=2, socket_timeout=2, decode_responses=True)
-        instances = sorted(client.smembers(f"{WORKER_HEARTBEAT_PREFIX}instances:{worker_name}") or [])
+        client.zrem(f"{WORKER_HEARTBEAT_PREFIX}zinstances:{worker_name}", inst)
+        client.delete(f"{WORKER_HEARTBEAT_PREFIX}{worker_name}:{inst}")
+    except Exception:
+        logger.debug("Failed to remove worker heartbeat for %s:%s", worker_name, inst, exc_info=True)
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+
+def check_worker_heartbeats(worker_name: str, cleanup_after_seconds: int = 180) -> dict:
+    redis_url = os.getenv("REDIS_URL", "").strip()
+    if not redis_url:
+        return {"status": "not_configured", "healthy_workers": [], "stale_workers": []}
+    now_ts = time.time()
+    client = None
+    try:
+        client = redis.from_url(redis_url, socket_connect_timeout=2, socket_timeout=2, decode_responses=True)
+        zkey = f"{WORKER_HEARTBEAT_PREFIX}zinstances:{worker_name}"
+        # Prune rolled-out / long-gone instances so old pods never permanently degrade readiness.
+        client.zremrangebyscore(zkey, "-inf", now_ts - cleanup_after_seconds)
+        instances = sorted(client.zrange(zkey, 0, -1) or [])
         if not instances:
-            return {"status": "unhealthy", "healthy_workers": [], "stale_workers": ["no_registered_workers"]}
+            return {"status": "starting", "healthy_workers": [], "stale_workers": []}
         healthy: list[str] = []
         stale: list[str] = []
         for inst in instances:
@@ -92,11 +118,16 @@ def check_worker_heartbeats(worker_name: str) -> dict:
                 healthy.append(inst)
             else:
                 stale.append(inst)
-        status = "healthy" if (healthy and not stale) else "unhealthy"
+        if healthy and not stale:
+            status = "healthy"
+        elif healthy and stale:
+            status = "degraded"
+        else:
+            status = "unhealthy"
         return {"status": status, "healthy_workers": healthy, "stale_workers": stale}
     except Exception:
-        logger.warning("Worker heartbeat check failed for %s", worker_name, exc_info=True)
-        return {"status": "unhealthy", "healthy_workers": [], "stale_workers": ["redis_error"]}
+        logger.warning("Worker heartbeat check unavailable (Redis outage) for %s", worker_name, exc_info=True)
+        return {"status": "redis_unavailable", "healthy_workers": [], "stale_workers": []}
     finally:
         if client is not None:
             try:
@@ -106,7 +137,13 @@ def check_worker_heartbeats(worker_name: str) -> dict:
 
 
 def check_worker_heartbeat(worker_name: str) -> str:
-    return check_worker_heartbeats(worker_name)["status"]
+    res = check_worker_heartbeats(worker_name)
+    # Partial failure ("degraded") preserves healthy remaining capacity; Redis outage/startup does not falsely mark crashed.
+    if res["status"] in {"healthy", "degraded", "starting"}:
+        return "healthy"
+    if res["status"] == "redis_unavailable":
+        return "unknown"
+    return res["status"]
 
 
 def build_readiness_payload(

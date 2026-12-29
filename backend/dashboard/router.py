@@ -99,22 +99,55 @@ def get_dashboard_user(
             token,
             secret,
             algorithms=["HS256"],
-            options={"require": ["sub", "user_id", "exp"]},
+            options={"require": ["sub", "user_id", "tenant_id", "exp"]},
         )
         user_id = int(payload["user_id"])
         email = str(payload["sub"]).strip().lower()
-    except (jwt.InvalidTokenError, TypeError, ValueError):
+        jwt_tenant = str(payload["tenant_id"] or "").strip()[:100]
+    except (jwt.InvalidTokenError, TypeError, ValueError, KeyError):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired token",
+            detail="Invalid, expired, or tenant-missing token",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    jwt_tenant = str(payload.get("tenant_id") or "").strip()[:100]
     if not jwt_tenant:
-        jwt_tenant = "default"
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Verified tenant membership claim is required",
+        )
     if x_tenant_id and x_tenant_id.strip()[:100] != jwt_tenant:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cross-tenant header mismatch")
+
+    # Fail closed: require an existing user with verified server-side tenant membership.
+    from backend.auth_service.models import User
+
+    db = None
+    try:
+        db = _get_session_factory()()
+        db_user = db.get(User, user_id)
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Tenant membership verification unavailable",
+        )
+    finally:
+        if db is not None:
+            db.close()
+
+    if db_user is None or not db_user.tenant_id or not db_user.tenant_id.strip():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Verified server-side tenant membership is required",
+        )
+    if db_user.tenant_id.strip()[:100] != jwt_tenant:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant membership mismatch",
+        )
+
     return DashboardUser(user_id=user_id, email=email, tenant_id=jwt_tenant)
 
 

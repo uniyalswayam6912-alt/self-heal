@@ -59,10 +59,10 @@ def resolve_team_and_recipient(
     target_service: str,
     diagnosed_root_cause: str,
     severity: str,
-) -> tuple[str, int, str | None]:
-    """Return (team_name, user_id, recipient_email) for Notification Service routing."""
+) -> tuple[str, int | None, str | None]:
+    """Return (team_name, user_id, recipient_email) strictly within the tenant's own config."""
     cfg = _load_team_config()
-    tenant_cfg = cfg.get(tenant_id) if isinstance(cfg.get(tenant_id), dict) else cfg.get("default", {})
+    tenant_cfg = cfg.get(tenant_id) if isinstance(cfg.get(tenant_id), dict) else {}
     if not isinstance(tenant_cfg, dict):
         tenant_cfg = {}
 
@@ -76,8 +76,9 @@ def resolve_team_and_recipient(
         )
 
     team_entry = tenant_cfg.get(team, {}) if isinstance(tenant_cfg.get(team), dict) else {}
-    user_id = int(team_entry.get("user_id", os.getenv("ESCALATION_DEFAULT_USER_ID", "1")))
-    recipient_email = team_entry.get("email") or os.getenv("ESCALATION_DEFAULT_EMAIL") or None
+    raw_uid = team_entry.get("user_id")
+    user_id = int(raw_uid) if raw_uid is not None else None
+    recipient_email = team_entry.get("email") or None
     return team, user_id, recipient_email
 
 
@@ -168,8 +169,14 @@ def retry_failed_escalation_notifications(session_factory, notify_fn=None) -> in
                 summary.get("diagnosed_root_cause", ""),
                 esc.severity,
             )
+            if notify_fn is None and user_id is None and not recipient_email:
+                db.refresh(esc)
+                esc.notification_status = "unconfigured"
+                esc.notification_claimed_at = None
+                db.commit()
+                continue
             title = f"[ESCALATION #{esc.id}] {esc.severity.upper()}: {esc.target_service}"
-            status, ref = dispatcher(user_id, recipient_email, title, esc.summary_json)
+            status, ref = dispatcher(user_id or 0, recipient_email, title, esc.summary_json)
             db.refresh(esc)
             esc.notification_status = status
             esc.notification_reference = ref
@@ -277,8 +284,11 @@ def create_escalation(
             f"Rejected actions: {', '.join(rejected_actions or []) or 'none'}\n"
             f"Attempted recoveries: {len(attempted_recoveries or [])}\n"
         )
-        dispatcher = notify_fn or _dispatch_via_notification_service
-        notif_status, notif_ref = dispatcher(user_id, recipient_email, title, body)
+        if notify_fn is None and user_id is None and not recipient_email:
+            notif_status, notif_ref = "unconfigured", "no_tenant_recipient_configured"
+        else:
+            dispatcher = notify_fn or _dispatch_via_notification_service
+            notif_status, notif_ref = dispatcher(user_id or 0, recipient_email, title, body)
         esc.notification_status = notif_status
         esc.notification_reference = notif_ref
         db.commit()

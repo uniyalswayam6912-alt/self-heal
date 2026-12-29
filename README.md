@@ -55,7 +55,7 @@ Self-Heal is an AI-powered autonomous microservices self-healing platform built 
   ```bash
   python -m pytest -q
   ```
-  Verified result: **86 passed**.
+  Verified result: **88 passed**.
 
 - **ML Anomaly Detection evaluation**:
   ```bash

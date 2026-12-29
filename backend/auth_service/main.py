@@ -228,6 +228,8 @@ def login_user(
         "iat": now,
         "exp": now + timedelta(minutes=ACCESS_TOKEN_MINUTES),
     }
+    if user.tenant_id:
+        payload["tenant_id"] = user.tenant_id
 
     token = jwt.encode(
         payload,
@@ -273,5 +275,6 @@ def get_current_user(
     return {
         "id": user.id,
         "email": user.email,
+        "tenant_id": user.tenant_id,
         "message": "You are authenticated",
     }

@@ -113,6 +113,12 @@ def verify_application_outcome(
         if not ok:
             failures.append("integration_unhealthy")
 
+    if "worker_heartbeats_healthy" in app:
+        ok = bool(app["worker_heartbeats_healthy"])
+        checks["worker_heartbeat_ok"] = ok
+        if not ok:
+            failures.append("worker_heartbeats_unhealthy")
+
     if not pod_ready or failures:
         return ApplicationOutcome(
             verified=False,

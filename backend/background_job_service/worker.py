@@ -1,3 +1,4 @@
+import atexit
 import json
 import logging
 import os
@@ -16,7 +17,7 @@ from backend.background_job_service.messaging import (
 )
 from backend.background_job_service.models import Job
 from backend.failure_simulator.simulator import get_active_simulation
-from backend.observability.health import record_worker_heartbeat
+from backend.observability.health import record_worker_heartbeat, remove_worker_heartbeat
 from backend.observability.logging import configure_logging
 from backend.observability.metrics import (
     BACKGROUND_JOB_DURATION_SECONDS,
@@ -26,6 +27,7 @@ from backend.observability.metrics import (
 configure_logging("background-job-worker")
 logger = logging.getLogger(__name__)
 WORKER_INSTANCE_ID = os.getenv("HOSTNAME") or f"{socket.gethostname()}-{os.getpid()}"
+atexit.register(remove_worker_heartbeat, "background-job-worker", WORKER_INSTANCE_ID)
 
 
 def _safe_publish_event(event_type: str, job_id: int, extra: dict | None = None) -> None:

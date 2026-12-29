@@ -1,4 +1,5 @@
 import json
+import os
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -541,21 +542,33 @@ def run_autonomous_recovery(
     app_sig = ev_dict.get("app_signals") or {}
     metrics_sig = ev_dict.get("metrics") or {}
 
+    # Check evidence freshness (stale evidence blocks autonomous recovery).
+    evidence_fresh = False
+    collected_at_raw = ev_dict.get("collected_at")
+    if collected_at_raw:
+        try:
+            collected_dt = datetime.fromisoformat(str(collected_at_raw).replace("Z", "+00:00"))
+            if collected_dt.tzinfo is None:
+                collected_dt = collected_dt.replace(tzinfo=timezone.utc)
+            max_age = int(os.getenv("EVIDENCE_MAX_AGE_SECONDS", "120"))
+            evidence_fresh = (datetime.now(timezone.utc) - collected_dt).total_seconds() <= max_age
+        except ValueError:
+            evidence_fresh = False
+
     # Never interpret missing dependency evidence as healthy.
-    has_dep_signal = any(
-        k in app_sig for k in ("db_connections_pct", "postgres_healthy", "redis_healthy", "kafka_healthy")
-    )
-    if not has_dep_signal:
+    required_dep_keys = ("postgres_healthy", "redis_healthy", "kafka_healthy", "db_connections_pct")
+    has_all_deps = all(k in app_sig for k in required_dep_keys)
+    if not evidence_fresh or not has_all_deps:
         deps_healthy = False
     else:
-        db_conns = float(app_sig.get("db_connections_pct", 0) or 0)
+        db_conns = float(app_sig.get("db_connections_pct", 100))
         ext_fail = float(metrics_sig.get("external_api_failure_rate", 0) or 0)
-        pg_ok = app_sig.get("postgres_healthy", True) not in {False, "unhealthy"}
-        redis_ok = app_sig.get("redis_healthy", True) not in {False, "unhealthy"}
-        kafka_ok = app_sig.get("kafka_healthy", True) not in {False, "unhealthy"}
+        pg_ok = app_sig.get("postgres_healthy") is True
+        redis_ok = app_sig.get("redis_healthy") is True
+        kafka_ok = app_sig.get("kafka_healthy") is True
         deps_healthy = pg_ok and redis_ok and kafka_ok and db_conns < 85 and ext_fail < 0.2
 
-    # Enforce tenant-specific AutonomyPolicyRecord if configured (can tighten, never widen).
+    # Enforce tenant-specific AutonomyPolicyRecord if configured (empty allowlist denies all autonomous actions).
     effective_autonomy = autonomy_enabled
     effective_pairs = enabled_pairs
     db_pol = session_factory()
@@ -575,8 +588,8 @@ def run_autonomous_recovery(
                 for item in json.loads(pol.enabled_pairs_json or "[]")
                 if len(item.split(":")) == 3
             }
-            if pol_pairs:
-                effective_pairs = pol_pairs if effective_pairs is None else (effective_pairs & pol_pairs)
+            # Empty tenant allowlist explicitly denies autonomous actions (never fall back to defaults).
+            effective_pairs = pol_pairs if effective_pairs is None else (effective_pairs & pol_pairs)
     finally:
         db_pol.close()
 

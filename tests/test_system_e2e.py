@@ -222,16 +222,16 @@ def test_k8s_client_refuses_healthy_pod_and_targets_unhealthy_pod():
 
     k8s = KubernetesRecoveryClient(namespace="self-heal")
 
-    healthy_pod_1 = SimpleNamespace(
-        metadata=SimpleNamespace(name="background-job-worker-aaa"),
-        status=SimpleNamespace(container_statuses=[SimpleNamespace(ready=True, restart_count=0, state=None)]),
+    healthy_pod_with_history = SimpleNamespace(
+        metadata=SimpleNamespace(name="background-job-worker-aaa", namespace="self-heal", deletion_timestamp=None, owner_references=[]),
+        status=SimpleNamespace(container_statuses=[SimpleNamespace(ready=True, restart_count=5, state=None)]),
     )
     healthy_pod_2 = SimpleNamespace(
-        metadata=SimpleNamespace(name="background-job-worker-bbb"),
+        metadata=SimpleNamespace(name="background-job-worker-bbb", namespace="self-heal", deletion_timestamp=None, owner_references=[]),
         status=SimpleNamespace(container_statuses=[SimpleNamespace(ready=True, restart_count=0, state=None)]),
     )
     unhealthy_pod = SimpleNamespace(
-        metadata=SimpleNamespace(name="background-job-worker-bad"),
+        metadata=SimpleNamespace(name="background-job-worker-bad", namespace="self-heal", deletion_timestamp=None, owner_references=[]),
         status=SimpleNamespace(
             container_statuses=[
                 SimpleNamespace(
@@ -244,32 +244,54 @@ def test_k8s_client_refuses_healthy_pod_and_targets_unhealthy_pod():
     )
 
     deleted = []
-    calls = {"list": 0}
+
+    class _FakeAppsV1:
+        def read_namespaced_deployment(self, name, namespace):
+            return SimpleNamespace(
+                metadata=SimpleNamespace(generation=1),
+                spec=SimpleNamespace(replicas=2, selector=SimpleNamespace(match_labels={"app": name})),
+                status=SimpleNamespace(
+                    observed_generation=1,
+                    ready_replicas=2,
+                    updated_replicas=2,
+                    available_replicas=2,
+                ),
+            )
 
     class _FakeCoreV1:
         def list_namespaced_pod(self, namespace, label_selector):
-            calls["list"] += 1
-            if deleted:
-                return SimpleNamespace(items=[healthy_pod_1])
-            return SimpleNamespace(items=[healthy_pod_1, healthy_pod_2])
+            return SimpleNamespace(items=[healthy_pod_with_history, healthy_pod_2])
 
         def delete_namespaced_pod(self, name, namespace):
             deleted.append(name)
 
-    k8s._apps_v1 = object()
+    k8s._apps_v1 = _FakeAppsV1()
     k8s._core_v1 = _FakeCoreV1()
 
-    # All healthy -> must refuse recovery
+    # Historical restart_count > 0 on a currently ready pod -> must refuse recovery
     with pytest.raises(RuntimeError, match="refusing to delete a healthy pod"):
         k8s.restart_pod("background-job-worker")
     assert deleted == []
 
-    # One unhealthy pod -> deletes ONLY the unhealthy pod and waits for disappearance
+    # Ambiguous (>1 unhealthy pod) -> must refuse deletion
+    class _FakeCoreV1Ambiguous:
+        def list_namespaced_pod(self, namespace, label_selector):
+            return SimpleNamespace(items=[unhealthy_pod, unhealthy_pod])
+
+        def delete_namespaced_pod(self, name, namespace):
+            deleted.append(name)
+
+    k8s._core_v1 = _FakeCoreV1Ambiguous()
+    with pytest.raises(RuntimeError, match="Ambiguous pod target"):
+        k8s.restart_pod("background-job-worker")
+    assert deleted == []
+
+    # Exactly one confirmed unhealthy pod -> deletes ONLY the unhealthy pod and waits for disappearance + readiness
     class _FakeCoreV1WithBad:
         def list_namespaced_pod(self, namespace, label_selector):
             if deleted:
-                return SimpleNamespace(items=[healthy_pod_1])
-            return SimpleNamespace(items=[healthy_pod_1, unhealthy_pod])
+                return SimpleNamespace(items=[healthy_pod_with_history, healthy_pod_2])
+            return SimpleNamespace(items=[healthy_pod_with_history, unhealthy_pod])
 
         def delete_namespaced_pod(self, name, namespace):
             deleted.append(name)
@@ -399,3 +421,111 @@ def test_missing_dependency_metrics_blocks_autonomy_and_tenant_bound_auth():
         assert ok_wrong is False
     finally:
         db.close()
+
+
+def test_empty_tenant_allowlist_and_redis_outage_and_concurrent_leases(monkeypatch):
+    import json
+    from datetime import datetime, timedelta, timezone
+    from backend.observability.health import check_worker_heartbeat, check_worker_heartbeats
+    from backend.observability.incidents import AutonomyPolicyRecord, IncidentRecord
+    from backend.recovery_coordinator.coordinator import RecoveryCoordinator
+    from backend.recovery_coordinator.policies import PolicyConfig
+    from backend.recovery_intelligence.recommender import LLMRecommender, RecoveryRecommendation
+    from backend.recovery_intelligence.service import run_autonomous_recovery
+    from backend.recovery_intelligence.system_validation import _StubK8sClient
+
+    # Redis outage must return redis_unavailable / unknown, never falsely "unhealthy"
+    monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:63999/0")
+    hb = check_worker_heartbeats("background-job-worker")
+    assert hb["status"] == "redis_unavailable"
+    assert check_worker_heartbeat("background-job-worker") == "unknown"
+
+    # Empty tenant allowlist denies autonomous recovery even if AUTONOMY_ENABLED=true
+    db = SessionLocal()
+    try:
+        db.add(
+            AutonomyPolicyRecord(
+                tenant_id="tenant-strict",
+                autonomy_enabled=True,
+                enabled_pairs_json=json.dumps([]),
+                cooldown_seconds=60,
+                max_retries=2,
+                max_replicas=5,
+                kill_switch=False,
+            )
+        )
+        inc = IncidentRecord(
+            failure_type="worker_or_process_crash",
+            severity="high",
+            affected_service="background-job-worker",
+            status="open",
+            tenant_id="tenant-strict",
+        )
+        db.add(inc)
+        db.commit()
+        db.refresh(inc)
+        inc_id = inc.id
+    finally:
+        db.close()
+
+    class _WorkerLLM(LLMRecommender):
+        @property
+        def is_configured(self) -> bool:
+            return True
+
+        def recommend(self, evidence, allow_rule_fallback: bool = True):
+            return RecoveryRecommendation(
+                diagnosed_root_cause="worker_or_process_crash",
+                recommended_action="restart_pod",
+                target_service="background-job-worker",
+                requested_replicas=None,
+                confidence=0.9,
+                reasoning="Worker pod crashed",
+                recommender_source="llm",
+                evidence_fingerprint=evidence.evidence_fingerprint(),
+            )
+
+    coord = RecoveryCoordinator(
+        session_factory=SessionLocal,
+        k8s_client=_StubK8sClient(),
+        policy_config=PolicyConfig(cooldown_seconds=0, max_retries=2),
+        verifier_fn=lambda *a, **kw: (True, "ready"),
+    )
+    res = run_autonomous_recovery(
+        inc_id,
+        SessionLocal,
+        coord,
+        recommender=_WorkerLLM(),
+        metrics_override={"http_error_rate": 0.2},
+        k8s_state_override={"replicas": 2, "ready_replicas": 1},
+        app_signals_override={"postgres_healthy": True, "redis_healthy": True, "kafka_healthy": True, "db_connections_pct": 20},
+        autonomy_enabled=True,
+        notify_fn=lambda *a: ("sent", "noop"),
+    )
+    assert res["status"] == "escalated"
+
+    # Concurrent processing lease blocks active claim, recovers expired claim
+    db = SessionLocal()
+    try:
+        row = db.get(IncidentRecord, inc_id)
+        row.processing_claim_owner = "other-coordinator"
+        row.processing_claimed_at = datetime.now(timezone.utc)
+        db.commit()
+    finally:
+        db.close()
+
+    # Active lease -> skipped by run_once
+    coord.detect_unhealthy_services = lambda: []
+    assert coord.run_once(lease_seconds=120) == []
+
+    # Expired lease -> recovered and processed
+    db = SessionLocal()
+    try:
+        row = db.get(IncidentRecord, inc_id)
+        row.processing_claimed_at = datetime.now(timezone.utc) - timedelta(minutes=10)
+        db.commit()
+    finally:
+        db.close()
+
+    res_list = coord.run_once(lease_seconds=120)
+    assert len(res_list) == 1

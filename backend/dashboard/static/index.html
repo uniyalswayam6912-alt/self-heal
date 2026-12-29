@@ -155,21 +155,38 @@
       document.getElementById("login-card").classList.remove("hidden");
     }
 
-    function escHtml(val) {
-      return String(val == null ? "" : val)
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;")
-        .replace(/'/g, "&#39;");
+    function el(tag, attrs = {}, children = []) {
+      const node = document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        if (k === "className") node.className = v;
+        else if (k === "style") node.setAttribute("style", v);
+        else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2).toLowerCase(), v);
+        else node.setAttribute(k, v);
+      }
+      for (const c of (Array.isArray(children) ? children : [children])) {
+        if (c == null) continue;
+        node.appendChild(typeof c === "string" || typeof c === "number" ? document.createTextNode(String(c)) : c);
+      }
+      return node;
     }
 
     function badge(val) {
       const v = String(val || "unknown").toLowerCase();
-      const safe = escHtml(v);
-      if (["ready", "healthy", "resolved", "passed", "success", "approved"].includes(v)) return `<span class="badge ok">${safe}</span>`;
-      if (["open", "recovering", "acknowledged", "pending", "inconclusive"].includes(v)) return `<span class="badge warn">${safe}</span>`;
-      return `<span class="badge err">${safe}</span>`;
+      const cls = ["ready", "healthy", "resolved", "passed", "success", "approved"].includes(v)
+        ? "badge ok"
+        : (["open", "recovering", "acknowledged", "pending", "inconclusive"].includes(v) ? "badge warn" : "badge err");
+      return el("span", { className: cls }, v);
+    }
+
+    function mkTable(headers, rows) {
+      const thead = el("thead", {}, el("tr", {}, headers.map(h => el("th", {}, h))));
+      const tbody = el("tbody", {}, rows);
+      return el("table", {}, [thead, tbody]);
+    }
+
+    function mount(id, node) {
+      const container = document.getElementById(id);
+      container.replaceChildren(node);
     }
 
     async function refreshAll() {
@@ -205,67 +222,87 @@
         ["Median Detection (ms)", s.median_detection_ms != null ? s.median_detection_ms : "N/A"],
         ["Avg Recovery (s)", s.avg_recovery_seconds != null ? s.avg_recovery_seconds : "N/A"],
       ];
-      document.getElementById("kpi-grid").innerHTML = kpis.map(([l, v]) => `<div class="stat"><div class="label">${l}</div><div class="val">${v}</div></div>`).join("");
+      document.getElementById("kpi-grid").replaceChildren(
+        ...kpis.map(([l, v]) => el("div", { className: "stat" }, [el("div", { className: "label" }, l), el("div", { className: "val" }, String(v))]))
+      );
 
       const rows = (ov.services || []).map(svc => {
         const m = svc.metrics || {};
-        return `<tr>
-          <td><strong>${escHtml(svc.service)}</strong></td>
-          <td>${badge(svc.status)}</td>
-          <td>${m.cpu_percent != null ? Number(m.cpu_percent).toFixed(1) + "%" : "-"}</td>
-          <td>${m.memory_rss_mb != null ? Number(m.memory_rss_mb).toFixed(1) + " MiB" : "-"}</td>
-          <td>${m.p95_latency_seconds != null ? (Number(m.p95_latency_seconds) * 1000).toFixed(1) + " ms" : "-"}</td>
-          <td>${m.http_error_rate != null ? (Number(m.http_error_rate) * 100).toFixed(2) + "%" : "-"}</td>
-          <td>${m.kafka_consumer_lag != null ? escHtml(m.kafka_consumer_lag) : "-"}</td>
-        </tr>`;
-      }).join("");
-      document.getElementById("services-container").innerHTML = `<table><thead><tr><th>Service</th><th>Status</th><th>CPU</th><th>Memory</th><th>p95 Latency</th><th>Error Rate</th><th>Kafka Lag</th></tr></thead><tbody>${rows}</tbody></table>`;
+        return el("tr", {}, [
+          el("td", {}, el("strong", {}, svc.service)),
+          el("td", {}, badge(svc.status)),
+          el("td", {}, m.cpu_percent != null ? Number(m.cpu_percent).toFixed(1) + "%" : "-"),
+          el("td", {}, m.memory_rss_mb != null ? Number(m.memory_rss_mb).toFixed(1) + " MiB" : "-"),
+          el("td", {}, m.p95_latency_seconds != null ? (Number(m.p95_latency_seconds) * 1000).toFixed(1) + " ms" : "-"),
+          el("td", {}, m.http_error_rate != null ? (Number(m.http_error_rate) * 100).toFixed(2) + "%" : "-"),
+          el("td", {}, m.kafka_consumer_lag != null ? String(m.kafka_consumer_lag) : "-"),
+        ]);
+      });
+      mount("services-container", mkTable(["Service", "Status", "CPU", "Memory", "p95 Latency", "Error Rate", "Kafka Lag"], rows));
     }
 
     function renderIncidents(list) {
-      if (!list.length) { document.getElementById("incidents-container").innerHTML = '<div class="empty">No incidents recorded.</div>'; return; }
-      const rows = list.map(i => `<tr>
-        <td>#${Number(i.id)}</td><td>${escHtml(i.affected_service)}</td><td>${escHtml(i.failure_type)}</td><td>${badge(i.severity)}</td><td>${badge(i.status)}</td>
-        <td>${(i.anomalies || []).map(a => `${escHtml(a.detector)}:${escHtml(a.type)} (${escHtml(a.score)})`).join("<br/>") || "-"}</td>
-        <td>${(i.recovery_history || []).map(h => `#${Number(h.attempt)} ${escHtml(h.action)} -> ${escHtml(h.outcome)}`).join("<br/>") || "-"}</td>
-      </tr>`).join("");
-      document.getElementById("incidents-container").innerHTML = `<table><thead><tr><th>ID</th><th>Service</th><th>Type</th><th>Severity</th><th>Status</th><th>AI/ML Anomalies</th><th>Recovery History</th></tr></thead><tbody>${rows}</tbody></table>`;
+      if (!list.length) { mount("incidents-container", el("div", { className: "empty" }, "No incidents recorded.")); return; }
+      const rows = list.map(i => el("tr", {}, [
+        el("td", {}, `#${Number(i.id)}`),
+        el("td", {}, i.affected_service),
+        el("td", {}, i.failure_type),
+        el("td", {}, badge(i.severity)),
+        el("td", {}, badge(i.status)),
+        el("td", {}, (i.anomalies || []).map(a => `${a.detector}:${a.type} (${a.score})`).join(" | ") || "-"),
+        el("td", {}, (i.recovery_history || []).map(h => `#${Number(h.attempt)} ${h.action} -> ${h.outcome}`).join(" | ") || "-"),
+      ]));
+      mount("incidents-container", mkTable(["ID", "Service", "Type", "Severity", "Status", "AI/ML Anomalies", "Recovery History"], rows));
     }
 
     function renderDecisions(list) {
-      if (!list.length) { document.getElementById("decisions-container").innerHTML = '<div class="empty">No recovery decisions yet.</div>'; return; }
+      if (!list.length) { mount("decisions-container", el("div", { className: "empty" }, "No recovery decisions yet.")); return; }
       const rows = list.map(d => {
-        const safeFp = escHtml(d.recommendation_fingerprint);
-        let actions = "-";
+        const ctrlChildren = [];
         if (d.execution_status === "not_executed" && d.safety_approved && d.approval_status === "pending") {
-          actions = `<button onclick="approveDec(${Number(d.id)}, '${safeFp}')">Approve</button><button class="danger" onclick="rejectDec(${Number(d.id)})">Reject</button>`;
+          ctrlChildren.push(el("button", { onClick: () => approveDec(d.id, d.recommendation_fingerprint) }, "Approve"));
+          ctrlChildren.push(el("button", { className: "danger", onClick: () => rejectDec(d.id) }, "Reject"));
         } else if (d.execution_status === "not_executed" && d.approval_status === "approved" && AUTH_TOKENS[d.id]) {
-          actions = `<button onclick="execDec(${Number(d.id)}, '${safeFp}')">Execute</button>`;
+          ctrlChildren.push(el("button", { onClick: () => execDec(d.id, d.recommendation_fingerprint) }, "Execute"));
+        } else {
+          ctrlChildren.push("-");
         }
-        return `<tr>
-          <td>#${Number(d.id)} (Inc #${Number(d.incident_id)})</td>
-          <td>${escHtml(d.target_service)}</td>
-          <td>${escHtml(d.diagnosed_root_cause)}<br/><small style="color:var(--muted)">${escHtml(d.recommender_source)}${d.model_name ? " / " + escHtml(d.model_name) : ""}</small></td>
-          <td><code>${escHtml(d.recommended_action)}</code></td>
-          <td>${badge(d.safety_approved ? "approved" : "rejected")}<br/><small>${(d.safety_reasons || []).map(escHtml).join("; ")}</small></td>
-          <td>${badge(d.approval_status)} / ${badge(d.execution_status)} / ${badge(d.app_verification_status || "n/a")}</td>
-          <td>${actions}</td>
-        </tr>`;
-      }).join("");
-      document.getElementById("decisions-container").innerHTML = `<table><thead><tr><th>ID</th><th>Target</th><th>Diagnosis</th><th>Action</th><th>Safety</th><th>Approval / Exec / App Verify</th><th>Controls</th></tr></thead><tbody>${rows}</tbody></table>`;
+        return el("tr", {}, [
+          el("td", {}, `#${Number(d.id)} (Inc #${Number(d.incident_id)})`),
+          el("td", {}, d.target_service),
+          el("td", {}, [d.diagnosed_root_cause, el("br"), el("small", { style: "color:var(--muted)" }, `${d.recommender_source}${d.model_name ? " / " + d.model_name : ""}`)]),
+          el("td", {}, el("code", {}, d.recommended_action)),
+          el("td", {}, [badge(d.safety_approved ? "approved" : "rejected"), el("br"), el("small", {}, (d.safety_reasons || []).join("; "))]),
+          el("td", {}, [badge(d.approval_status), " / ", badge(d.execution_status), " / ", badge(d.app_verification_status || "n/a")]),
+          el("td", {}, ctrlChildren),
+        ]);
+      });
+      mount("decisions-container", mkTable(["ID", "Target", "Diagnosis", "Action", "Safety", "Approval / Exec / App Verify", "Controls"], rows));
     }
 
     function renderEscalations(list) {
-      if (!list.length) { document.getElementById("escalations-container").innerHTML = '<div class="empty">No escalations.</div>'; return; }
-      const rows = list.map(e => `<tr>
-        <td>#${Number(e.id)} (Inc #${Number(e.incident_id)})</td><td>${escHtml(e.team)}</td><td>${escHtml(e.target_service)}</td><td>${badge(e.severity)}</td><td>${badge(e.status)}</td>
-        <td>${escHtml(e.assigned_to || "-")}</td><td>${badge(e.notification_status)}</td>
-        <td>
-          ${e.status === "open" ? `<button onclick="ackEsc(${Number(e.id)})">Acknowledge</button>` : ""}
-          ${e.status !== "resolved" ? `<button class="secondary" onclick="assignEsc(${Number(e.id)})">Assign</button><button onclick="resolveEsc(${Number(e.id)})">Resolve</button>` : "-"}
-        </td>
-      </tr>`).join("");
-      document.getElementById("escalations-container").innerHTML = `<table><thead><tr><th>ID</th><th>Team</th><th>Service</th><th>Severity</th><th>Status</th><th>Assigned</th><th>Notify</th><th>Actions</th></tr></thead><tbody>${rows}</tbody></table>`;
+      if (!list.length) { mount("escalations-container", el("div", { className: "empty" }, "No escalations.")); return; }
+      const rows = list.map(e => {
+        const btns = [];
+        if (e.status === "open") btns.push(el("button", { onClick: () => ackEsc(e.id) }, "Acknowledge"));
+        if (e.status !== "resolved") {
+          btns.push(el("button", { className: "secondary", onClick: () => assignEsc(e.id) }, "Assign"));
+          btns.push(el("button", { onClick: () => resolveEsc(e.id) }, "Resolve"));
+        } else {
+          btns.push("-");
+        }
+        return el("tr", {}, [
+          el("td", {}, `#${Number(e.id)} (Inc #${Number(e.incident_id)})`),
+          el("td", {}, e.team),
+          el("td", {}, e.target_service),
+          el("td", {}, badge(e.severity)),
+          el("td", {}, badge(e.status)),
+          el("td", {}, e.assigned_to || "-"),
+          el("td", {}, badge(e.notification_status)),
+          el("td", {}, btns),
+        ]);
+      });
+      mount("escalations-container", mkTable(["ID", "Team", "Service", "Severity", "Status", "Assigned", "Notify", "Actions"], rows));
     }
 
     function renderPolicy(p) {

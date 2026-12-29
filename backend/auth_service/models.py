@@ -23,3 +23,9 @@ class User(Base):
         String(255),
         nullable=False,
     )
+
+    tenant_id: Mapped[str | None] = mapped_column(
+        String(100),
+        nullable=True,
+        index=True,
+    )
