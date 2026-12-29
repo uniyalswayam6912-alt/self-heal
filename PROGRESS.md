@@ -1,0 +1,53 @@
+# Self-Heal Progress
+
+## Phase 1: Six Business Services
+- **Status:** Completed and verified
+- **Scope:** API Gateway, Auth Service, Project & Task Service, Background Job Service (Kafka worker + scheduler), Notification Service (Kafka + SMTP + DLQ), Integration Service (Fernet encryption, OAuth refresh, HMAC webhooks, Retry-After).
+
+## Phase 2: Monitoring & Observability
+- **Status:** Completed and verified
+- **Scope:** Structured JSON logging with secret redaction & `X-Request-ID`, Prometheus `/metrics` on all 6 services, `/health/live` & `/health/ready`, Prometheus + Alertmanager rules, Grafana provisioning & overview dashboard, `incident_records` & `recovery_history` models (`0005`).
+
+## Phase 3: Failure Simulation
+- **Status:** Completed and verified
+- **Scope:** Time-limited, reversible, dev/test-only failure simulator (`backend/failure_simulator/`) across API Gateway, Background Job Worker, Kafka, PostgreSQL, and Integration Service.
+
+## Phase 4: Kubernetes & Recovery Coordination
+- **Status:** Completed and verified
+- **Scope:** Kind cluster (`kind-self-heal`), K8s Deployments/Services/PVCs/Probes, namespace-scoped RBAC, and `RecoveryCoordinator` with cooldowns, retry limits, replica bounds, and health verification (`0006`).
+
+## Phase 5: AI/ML Detection, Diagnosis & Autonomous Recovery
+- **Status:** Completed and verified (rule baseline + trained ML anomaly detector + mocked LLM; live LLM evaluation unverified without `LLM_API_KEY`)
+- **Implemented:**
+  - `backend/recovery_intelligence/anomaly.py`: Pure-Python `LogisticAnomalyDetector` (standardized L2 logistic regression) vs `RuleAnomalyDetector` threshold baseline, strictly separated train (`360`) / validation (`120`) / held-out test (`180`) splits, `AnomalyFinding` persistence (`0009`).
+  - `backend/recovery_intelligence/evidence.py`: Telemetry/log/history sanitizer (redacts secrets, emails/PII, simulator metadata) + stable bucketed `evidence_fingerprint`.
+  - `backend/recovery_intelligence/recommender.py`: OpenAI-compatible `LLMRecommender` + advisory `recommend_with_rules` fallback; low-confidence/malformed → `unknown`.
+  - `backend/recovery_intelligence/risk_policy.py`: Versioned deterministic risk table v`1.0.0` keyed by `(fault, action, target)`; fail-closed default (`AUTONOMY_ENABLED=false`); when enabled, defaults to crashed stateless worker (`background-job-worker`) only with healthy dependencies.
+  - `backend/recovery_intelligence/safeguards.py` & `safety.py`: Single-use short-lived authorization tokens (`0008`), kill switch, per-target locks, global hourly rate limit, circuit breaker, max 2 failed attempts per incident.
+  - `backend/recovery_intelligence/escalation.py`: Tenant-isolated Escalation Manager reusing Notification Service with team routing, acknowledgement, assignment, verification-gated resolution, and audit logs.
+- **ML Evaluation Results (held-out test, 180 samples):**
+  - **ML Model (`LogisticAnomalyDetector`)**: Precision `0.9574` (target >=0.85), Recall `1.0000` (target >=0.90), F1 `0.9782`, Median detection latency `0.0023 ms` (target <=60,000 ms).
+  - **Rule Baseline (`RuleAnomalyDetector`)**: Precision `1.0000`, Recall `0.9333` (missed 6 subtle multi-metric anomalies), F1 `0.9655`, Median detection latency `0.0011 ms`.
+- **Outstanding:** Live LLM API evaluation (`LLM_API_KEY` not configured).
+
+
+## Phase 6: Self-Heal Dashboard — Completed & Verified
+- Implemented `/dashboard` UI (`backend/dashboard/static/index.html`) and `/dashboard/api/*` (`backend/dashboard/router.py`), mounted in `backend/api_gateway/main.py` and packaged in `backend/api_gateway/Dockerfile`.
+- Configured `compose.yaml` (`api-gateway` env vars `JWT_SECRET_KEY`, `PROMETHEUS_URL`, `SERVICE_API_KEY`).
+- Enforces JWT auth, `X-Tenant-ID` tenant isolation (rejecting cross-tenant header spoofing), server-side policy bounds (`max_retries <= 2`, `max_replicas <= 5`, `30 <= cooldown_seconds <= 3600`, risk-table pair validation), audit logging, and real DB/Prometheus/health data.
+- Tests (`tests/test_dashboard.py`): `4 passed` (`test_dashboard_html_and_auth_required`, `test_dashboard_overview_and_tenant_isolation`, `test_dashboard_policy_limits_enforced_and_logged`, `test_dashboard_decision_approve_reject_and_escalation_actions`).
+
+## Phase 7: Complete System Testing — Completed & Verified
+- Implemented repeatable 12-scenario end-to-end validation framework (`backend/recovery_intelligence/system_validation.py`) and automated suite (`tests/test_system_e2e.py`).
+- Covers: individual service failure, simultaneous failures, high latency/errors/resource exhaustion, worker crash & backlog, Kafka lag/interruption, DB failure & saturation, external integration failure, repeated incidents & failed recoveries, unsafe/impossible recovery rejection, insufficient evidence/invalid LLM escalation, expired/reused/invalidated approvals, and concurrent recovery lock + kill switch safeguards.
+- Enforces strict testing isolation (`APP_ENV` production guard, automatic environment restoration after every scenario, abort on unhealthy restoration).
+- Measured validation run (`python -m backend.recovery_intelligence.system_validation`): `12/12` scenarios passed, `0` false/unnecessary recoveries.
+- Full pytest suite: `81 passed in 72.59s`.
+- Docker Compose & Kind verified: `alembic upgrade head` applied through `0009_anomaly_and_policy`; `/dashboard` and `/health/ready` verified live.
+
+## Final Phase 5–7 Audit Fixes — Verified
+- **Worker autonomy:** `background-job-worker` scaled to `replicas: 2` in `k8s/services/background-job-service.yaml`; `DEFAULT_AUTONOMOUS_PAIRS` restricted strictly to `("worker_or_process_crash", "restart_pod", "background-job-worker")` with `dependencies_healthy` and `>=1` healthy replica remaining (`KubernetesRecoveryClient.restart_pod` targets unready/crash-looping pods first).
+- **LLM & rules:** Unavailable/timed-out/invalid LLM triggers escalation by default (`source="llm"`), with rule-based recovery (`recommender_source="rule_based"`) permitted ONLY for the `background-job-worker` `restart_pod` case.
+- **Dashboard & safeguards:** `execute_dashboard_decision` enforces tenant `AutonomyPolicyRecord` (`kill_switch`, tightened `PolicyConfig`); `run_autonomous_recovery` preserves `denied`/`rejected`/`skipped` status.
+- **Tests:** Full pytest suite `84 passed in 73.69s`; `system_validation` `12/12` scenarios passed.
+- **Live LLM Evaluation:** **NOT VERIFIED** (`LLM_API_KEY` not configured in `.env`).

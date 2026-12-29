@@ -89,6 +89,13 @@ def clean_tables():
 
     with engine.begin() as conn:
         for table in (
+            "autonomy_policy_configs",
+            "anomaly_findings",
+            "escalation_audit_logs",
+            "escalation_records",
+            "circuit_breaker_states",
+            "recovery_target_locks",
+            "recovery_authorizations",
             "recovery_decision_records",
             "recovery_history",
             "incident_records",

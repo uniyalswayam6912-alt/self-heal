@@ -107,6 +107,12 @@ def verify_application_outcome(
         if not ok:
             failures.append(f"external_api_failure_rate={m['external_api_failure_rate']}")
 
+    if "integration_healthy" in app:
+        ok = bool(app["integration_healthy"])
+        checks["integration_health_ok"] = ok
+        if not ok:
+            failures.append("integration_unhealthy")
+
     if not pod_ready or failures:
         return ApplicationOutcome(
             verified=False,

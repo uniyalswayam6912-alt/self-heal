@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from backend.dashboard.router import router as dashboard_router
 from backend.failure_simulator.simulator import (
     get_active_simulation,
     list_active_simulations,
@@ -108,6 +109,7 @@ if allowed_origins:
 
 app.add_middleware(MetricsMiddleware, service_name="api-gateway")
 app.add_middleware(RequestLoggingMiddleware, service_name="api-gateway")
+app.include_router(dashboard_router)
 
 
 def resolve_target_path(service: str, path: str) -> str:

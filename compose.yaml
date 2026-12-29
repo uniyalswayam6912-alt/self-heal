@@ -16,6 +16,9 @@ services:
       GATEWAY_TIMEOUT_SECONDS: ${GATEWAY_TIMEOUT_SECONDS:-15}
       REDIS_URL: redis://redis:6379/0
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in your .env file}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set JWT_SECRET_KEY in your .env file}
+      PROMETHEUS_URL: http://prometheus:9090
+      SERVICE_API_KEY: ${SERVICE_API_KEY:-}
       APP_ENV: ${APP_ENV:-development}
       FAILURE_SIMULATION_ENABLED: ${FAILURE_SIMULATION_ENABLED:-false}
     healthcheck:

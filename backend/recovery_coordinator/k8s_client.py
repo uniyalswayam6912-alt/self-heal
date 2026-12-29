@@ -55,7 +55,15 @@ class KubernetesRecoveryClient:
         )
         if not pods.items:
             raise RuntimeError(f"No pods found for app={deployment_name} in namespace {self.namespace}")
-        target_pod = pods.items[0].metadata.name
+
+        def _pod_unhealthy_rank(pod) -> tuple[int, int]:
+            statuses = getattr(getattr(pod, "status", None), "container_statuses", None) or []
+            unready = any(not getattr(cs, "ready", True) for cs in statuses)
+            restarts = sum(int(getattr(cs, "restart_count", 0) or 0) for cs in statuses)
+            return (1 if unready else 0, restarts)
+
+        sorted_pods = sorted(pods.items, key=_pod_unhealthy_rank, reverse=True)
+        target_pod = sorted_pods[0].metadata.name
         self._core_v1.delete_namespaced_pod(
             name=target_pod,
             namespace=self.namespace,

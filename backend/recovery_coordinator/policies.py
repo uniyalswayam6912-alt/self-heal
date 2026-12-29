@@ -37,7 +37,7 @@ DEFAULT_ACTION_MAP = {
 @dataclass(frozen=True)
 class PolicyConfig:
     cooldown_seconds: int = int(os.getenv("RECOVERY_COOLDOWN_SECONDS", "60"))
-    max_retries: int = int(os.getenv("RECOVERY_MAX_RETRIES", "3"))
+    max_retries: int = int(os.getenv("RECOVERY_MAX_RETRIES", "2"))
     timeout_seconds: int = int(os.getenv("RECOVERY_TIMEOUT_SECONDS", "60"))
     min_replicas: int = int(os.getenv("RECOVERY_MIN_REPLICAS", "1"))
     max_replicas: int = int(os.getenv("RECOVERY_MAX_REPLICAS", "5"))

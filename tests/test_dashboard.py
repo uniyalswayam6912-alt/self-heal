@@ -1,0 +1,372 @@
+"""Tests for Phase 6 Self-Heal Dashboard API and UI."""
+
+import json
+import logging
+from datetime import datetime, timedelta, timezone
+
+import jwt
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.api_gateway.main import app
+from backend.auth_service.database import SessionLocal
+from backend.dashboard import router as dashboard_router
+from backend.observability.incidents import (
+    AnomalyFinding,
+    EscalationRecord,
+    IncidentRecord,
+    RecoveryDecisionRecord,
+    RecoveryHistory,
+)
+
+
+def _make_token(secret: str, user_id: int = 1, email: str = "sre@example.com", tenant_id: str = "tenant-a") -> str:
+    now = datetime.now(timezone.utc)
+    return jwt.encode(
+        {
+            "sub": email,
+            "user_id": user_id,
+            "tenant_id": tenant_id,
+            "iat": now,
+            "exp": now + timedelta(minutes=30),
+        },
+        secret,
+        algorithm="HS256",
+    )
+
+
+@pytest.fixture
+def db_session_factory():
+    return SessionLocal
+
+
+@pytest.fixture
+def dashboard_client(db_session_factory, monkeypatch):
+    secret = "test-dashboard-secret-key-at-least-32-bytes"
+    monkeypatch.setenv("JWT_SECRET_KEY", secret)
+    monkeypatch.setattr(dashboard_router, "_get_session_factory", lambda: db_session_factory)
+    monkeypatch.setattr(dashboard_router, "_collect_prometheus_metrics", lambda svc, prom_url: {
+        "cpu_usage_percent": 12.5,
+        "memory_rss_bytes": 104857600,
+        "http_error_rate": 0.0,
+        "request_latency_p95_seconds": 0.04,
+        "kafka_consumer_lag": 0,
+    })
+
+    class _FakeHttpResponse:
+        status_code = 200
+        headers = {"content-type": "application/json"}
+
+        @staticmethod
+        def json():
+            return {"status": "ready", "dependencies": {"postgres": "ok"}}
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url):
+            return _FakeHttpResponse()
+
+    monkeypatch.setattr(dashboard_router.httpx, "Client", _FakeClient)
+    return TestClient(app), secret
+
+
+def test_dashboard_html_and_auth_required(dashboard_client):
+    client, _ = dashboard_client
+    html_res = client.get("/dashboard")
+    assert html_res.status_code == 200
+    assert "Self-Heal" in html_res.text
+
+    for path in [
+        "/dashboard/api/overview",
+        "/dashboard/api/incidents",
+        "/dashboard/api/decisions",
+        "/dashboard/api/escalations",
+        "/dashboard/api/policies",
+    ]:
+        res = client.get(path)
+        assert res.status_code == 401
+
+
+def test_dashboard_overview_and_tenant_isolation(dashboard_client, db_session_factory):
+    client, secret = dashboard_client
+    db = db_session_factory()
+    try:
+        inc_a = IncidentRecord(
+            failure_type="worker_or_process_crash",
+            severity="high",
+            affected_service="background-job-worker",
+            status="resolved",
+            tenant_id="tenant-a",
+            description="Worker crashed",
+        )
+        inc_b = IncidentRecord(
+            failure_type="database_failure",
+            severity="critical",
+            affected_service="auth-service",
+            status="open",
+            tenant_id="tenant-b",
+            description="Tenant B DB down",
+        )
+        db.add_all([inc_a, inc_b])
+        db.flush()
+
+        db.add(
+            RecoveryHistory(
+                incident_id=inc_a.id,
+                recovery_action="restart_deployment",
+                target_resource="background-job-worker",
+                attempt_number=1,
+                outcome="success",
+                verification_status="verified",
+                started_at=datetime.now(timezone.utc),
+                completed_at=datetime.now(timezone.utc),
+            )
+        )
+        db.add(
+            AnomalyFinding(
+                incident_id=inc_a.id,
+                affected_service="background-job-worker",
+                detector_source="ml_model",
+                anomaly_score=0.94,
+                is_anomaly=True,
+                anomaly_type="worker_or_process_crash",
+                detection_latency_ms=2.5,
+                tenant_id="tenant-a",
+            )
+        )
+        db.add(
+            EscalationRecord(
+                incident_id=inc_b.id,
+                tenant_id="tenant-b",
+                severity="critical",
+                team="database",
+                target_service="auth-service",
+                status="open",
+                summary_json=json.dumps({"reason": "DB down"}),
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    token_a = _make_token(secret, email="sre-a@example.com", tenant_id="tenant-a")
+    headers_a = {"Authorization": f"Bearer {token_a}"}
+
+    overview = client.get("/dashboard/api/overview", headers=headers_a)
+    assert overview.status_code == 200
+    body = overview.json()
+    assert body["tenant_id"] == "tenant-a"
+    assert len(body["services"]) == 6
+    assert body["stats"]["total_incidents"] == 1
+    assert body["stats"]["resolved_incidents"] == 1
+    assert body["stats"]["open_escalations"] == 0
+    assert body["stats"]["recovery_success_rate"] == 1.0
+    assert body["stats"]["anomaly_findings_count"] == 1
+
+    # X-Tenant-ID cannot spoof another tenant's data when JWT has tenant_id
+    spoof = client.get(
+        "/dashboard/api/escalations",
+        headers={"Authorization": f"Bearer {token_a}", "X-Tenant-ID": "tenant-b"},
+    )
+    assert spoof.status_code == 403
+
+    inc_res = client.get("/dashboard/api/incidents", headers=headers_a)
+    assert inc_res.status_code == 200
+    assert len(inc_res.json()["incidents"]) == 1
+    assert inc_res.json()["incidents"][0]["affected_service"] == "background-job-worker"
+
+
+def test_dashboard_policy_limits_enforced_and_logged(dashboard_client, caplog):
+    client, secret = dashboard_client
+    token = _make_token(secret, email="admin@example.com", tenant_id="tenant-a")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Exceeding server max_retries (2) must fail
+    bad_retries = client.put(
+        "/dashboard/api/policies",
+        headers=headers,
+        json={
+            "autonomy_enabled": True,
+            "enabled_pairs": ["worker_or_process_crash:restart_deployment:background-job-worker"],
+            "cooldown_seconds": 60,
+            "max_retries": 5,
+            "max_replicas": 3,
+            "kill_switch": False,
+        },
+    )
+    assert bad_retries.status_code == 400
+
+    # Exceeding server max_replicas (5) must fail
+    bad_replicas = client.put(
+        "/dashboard/api/policies",
+        headers=headers,
+        json={
+            "autonomy_enabled": True,
+            "enabled_pairs": [],
+            "cooldown_seconds": 60,
+            "max_retries": 2,
+            "max_replicas": 10,
+            "kill_switch": False,
+        },
+    )
+    assert bad_replicas.status_code == 400
+
+    # Unlisted / always-escalate pair must fail
+    bad_pair = client.put(
+        "/dashboard/api/policies",
+        headers=headers,
+        json={
+            "autonomy_enabled": True,
+            "enabled_pairs": ["database_failure:restart_deployment:auth-service"],
+            "cooldown_seconds": 60,
+            "max_retries": 2,
+            "max_replicas": 3,
+            "kill_switch": False,
+        },
+    )
+    assert bad_pair.status_code == 400
+
+    # Valid tightening update succeeds and is audit logged
+    with caplog.at_level(logging.INFO, logger="api-gateway.dashboard"):
+        ok = client.put(
+            "/dashboard/api/policies",
+            headers=headers,
+            json={
+                "autonomy_enabled": True,
+                "enabled_pairs": ["worker_or_process_crash:restart_deployment:background-job-worker"],
+                "cooldown_seconds": 120,
+                "max_retries": 1,
+                "max_replicas": 3,
+                "kill_switch": False,
+            },
+        )
+    assert ok.status_code == 200
+    assert ok.json()["max_retries"] == 1
+    assert ok.json()["cooldown_seconds"] == 120
+    assert "Dashboard autonomy policy updated by admin@example.com" in caplog.text
+
+    fetched = client.get("/dashboard/api/policies", headers=headers)
+    assert fetched.status_code == 200
+    assert fetched.json()["autonomy_enabled"] is True
+
+
+def test_dashboard_decision_approve_reject_and_escalation_actions(dashboard_client, db_session_factory, monkeypatch):
+    client, secret = dashboard_client
+    db = db_session_factory()
+    try:
+        inc = IncidentRecord(
+            failure_type="worker_or_process_crash",
+            severity="high",
+            affected_service="background-job-worker",
+            status="open",
+            tenant_id="tenant-a",
+        )
+        db.add(inc)
+        db.flush()
+
+        d1 = RecoveryDecisionRecord(
+            incident_id=inc.id,
+            target_service="background-job-worker",
+            tenant_id="tenant-a",
+            recommender_source="rules_fallback",
+            evidence_json="{}",
+            evidence_fingerprint="fp-ev-1",
+            diagnosed_root_cause="worker_or_process_crash",
+            recommended_action="restart_deployment",
+            confidence=0.85,
+            reasoning="Crash detected",
+            recommendation_fingerprint="fp-dash-1",
+            safety_approved=True,
+            approval_status="pending",
+            execution_status="not_executed",
+        )
+        d2 = RecoveryDecisionRecord(
+            incident_id=inc.id,
+            target_service="background-job-worker",
+            tenant_id="tenant-a",
+            recommender_source="rules_fallback",
+            evidence_json="{}",
+            evidence_fingerprint="fp-ev-2",
+            diagnosed_root_cause="worker_or_process_crash",
+            recommended_action="restart_deployment",
+            confidence=0.85,
+            reasoning="Crash detected",
+            recommendation_fingerprint="fp-dash-2",
+            safety_approved=True,
+            approval_status="pending",
+            execution_status="not_executed",
+        )
+        esc = EscalationRecord(
+            incident_id=inc.id,
+            tenant_id="tenant-a",
+            severity="high",
+            team="platform",
+            target_service="background-job-worker",
+            status="open",
+            summary_json=json.dumps({"reason": "Manual check"}),
+        )
+        db.add_all([d1, d2, esc])
+        db.commit()
+        d1_id, d2_id, esc_id = d1.id, d2.id, esc.id
+    finally:
+        db.close()
+
+    token_a = _make_token(secret, email="ops@example.com", tenant_id="tenant-a")
+    token_b = _make_token(secret, email="other@example.com", tenant_id="tenant-b")
+    headers_a = {"Authorization": f"Bearer {token_a}"}
+    headers_b = {"Authorization": f"Bearer {token_b}"}
+
+    # Cross-tenant reject blocked
+    assert client.post(f"/dashboard/api/decisions/{d1_id}/reject", headers=headers_b).status_code == 403
+
+    # Approve d1 -> returns single-use authorization_token
+    app_res = client.post(
+        f"/dashboard/api/decisions/{d1_id}/approve",
+        headers=headers_a,
+        json={"fingerprint": "fp-dash-1"},
+    )
+    assert app_res.status_code == 200
+    auth_token = app_res.json()["authorization_token"]
+    assert auth_token
+
+    # Reject d2
+    rej_res = client.post(f"/dashboard/api/decisions/{d2_id}/reject", headers=headers_a)
+    assert rej_res.status_code == 200
+    assert rej_res.json()["approval_status"] == "rejected"
+
+    # Execute d1 (mock execute_approved_decision so we don't need live k8s cluster here)
+    monkeypatch.setattr(
+        dashboard_router,
+        "execute_approved_decision",
+        lambda decision_id, session_factory, coordinator, authorization_token=None: {
+            "status": "executed",
+            "decision_id": decision_id,
+            "outcome_verified": True,
+        },
+    )
+    exec_res = client.post(
+        f"/dashboard/api/decisions/{d1_id}/execute",
+        headers=headers_a,
+        json={"fingerprint": "fp-dash-1", "authorization_token": auth_token},
+    )
+    assert exec_res.status_code == 200
+    assert exec_res.json()["outcome_verified"] is True
+
+    # Escalation acknowledge -> assign -> resolve
+    assert client.post(f"/dashboard/api/escalations/{esc_id}/acknowledge", headers=headers_a).status_code == 200
+    assert client.post(
+        f"/dashboard/api/escalations/{esc_id}/assign",
+        headers=headers_a,
+        json={"assignee": "oncall@example.com"},
+    ).status_code == 200
+    res_esc = client.post(f"/dashboard/api/escalations/{esc_id}/resolve", headers=headers_a)
+    assert res_esc.status_code == 200
+    assert res_esc.json()["status"] == "resolved"

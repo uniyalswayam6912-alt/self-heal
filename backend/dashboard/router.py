@@ -1,0 +1,611 @@
+import json
+import logging
+import os
+import statistics
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import httpx
+import jwt
+from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
+
+from backend.observability.incidents import (
+    AnomalyFinding,
+    AutonomyPolicyRecord,
+    EscalationRecord,
+    IncidentRecord,
+    RecoveryDecisionRecord,
+    RecoveryHistory,
+)
+from backend.recovery_coordinator.coordinator import RecoveryCoordinator
+from backend.recovery_coordinator.policies import PolicyConfig
+from backend.recovery_intelligence.escalation import (
+    acknowledge_escalation,
+    assign_escalation,
+    resolve_escalation,
+)
+from backend.recovery_intelligence.evidence import _collect_prometheus_metrics
+from backend.recovery_intelligence.risk_policy import (
+    ALWAYS_ESCALATE_FAULTS,
+    RISK_POLICY_TABLE,
+)
+from backend.recovery_intelligence.service import (
+    approve_decision,
+    execute_approved_decision,
+)
+
+logger = logging.getLogger("api-gateway.dashboard")
+
+router = APIRouter(prefix="/dashboard", tags=["dashboard"])
+
+STATIC_HTML_PATH = Path(__file__).resolve().parent / "static" / "index.html"
+
+SERVICE_PROBE_URLS = {
+    "api-gateway": os.getenv("API_GATEWAY_URL", "http://127.0.0.1:8000").rstrip("/") + "/health/ready",
+    "auth-service": os.getenv("AUTH_SERVICE_URL", "http://auth-service:8000").rstrip("/") + "/health/ready",
+    "project-task-service": os.getenv("PROJECT_TASK_SERVICE_URL", "http://project-task-service:8000").rstrip("/") + "/health/ready",
+    "background-job-service": os.getenv("BACKGROUND_JOB_SERVICE_URL", "http://background-job-service:8000").rstrip("/") + "/health/ready",
+    "notification-service": os.getenv("NOTIFICATION_SERVICE_URL", "http://notification-service:8000").rstrip("/") + "/health/ready",
+    "integration-service": os.getenv("INTEGRATION_SERVICE_URL", "http://integration-service:8000").rstrip("/") + "/health/ready",
+}
+
+# Server-enforced hard limits (dashboard can tighten, never exceed).
+SERVER_MAX_RETRIES = 2
+SERVER_MAX_REPLICAS = 5
+SERVER_MIN_COOLDOWN_SECONDS = 30
+SERVER_MAX_COOLDOWN_SECONDS = 3600
+
+_SESSION_FACTORY = None
+
+
+def _get_session_factory():
+    global _SESSION_FACTORY
+    if _SESSION_FACTORY is None:
+        db_url = os.getenv("DATABASE_URL", "").strip()
+        if not db_url:
+            raise HTTPException(status_code=500, detail="DATABASE_URL is not configured")
+        engine = create_engine(db_url, pool_pre_ping=True)
+        _SESSION_FACTORY = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    return _SESSION_FACTORY
+
+
+class DashboardUser(BaseModel):
+    user_id: int
+    email: str
+    tenant_id: str
+
+
+def get_dashboard_user(
+    authorization: str | None = Header(default=None),
+    x_tenant_id: str | None = Header(default=None, alias="X-Tenant-ID"),
+) -> DashboardUser:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    token = authorization.split(" ", 1)[1].strip()
+    secret = os.getenv("JWT_SECRET_KEY", "").strip()
+    if not secret:
+        raise HTTPException(status_code=500, detail="JWT_SECRET_KEY is not configured")
+    try:
+        payload = jwt.decode(
+            token,
+            secret,
+            algorithms=["HS256"],
+            options={"require": ["sub", "user_id", "exp"]},
+        )
+        user_id = int(payload["user_id"])
+        email = str(payload["sub"]).strip().lower()
+    except (jwt.InvalidTokenError, TypeError, ValueError):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    jwt_tenant = str(payload.get("tenant_id") or "").strip()[:100]
+    if jwt_tenant and x_tenant_id and x_tenant_id.strip()[:100] != jwt_tenant:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cross-tenant header mismatch")
+    tenant = (jwt_tenant or (x_tenant_id or "default").strip()[:100]) or "default"
+    return DashboardUser(user_id=user_id, email=email, tenant_id=tenant)
+
+
+class PolicyUpdateRequest(BaseModel):
+    autonomy_enabled: bool = False
+    enabled_pairs: list[str] = Field(default_factory=list)
+    cooldown_seconds: int = Field(default=60)
+    max_retries: int = Field(default=2)
+    max_replicas: int = Field(default=5)
+    kill_switch: bool = False
+
+
+class DecisionActionRequest(BaseModel):
+    fingerprint: str
+    authorization_token: str | None = None
+
+
+class EscalationAssignRequest(BaseModel):
+    assignee: str = Field(min_length=1, max_length=120)
+
+
+@router.get("", response_class=HTMLResponse)
+def serve_dashboard():
+    if not STATIC_HTML_PATH.exists():
+        raise HTTPException(status_code=404, detail="Dashboard UI not found")
+    return HTMLResponse(content=STATIC_HTML_PATH.read_text(encoding="utf-8"))
+
+
+@router.get("/api/overview")
+def get_overview(user: DashboardUser = Depends(get_dashboard_user)):
+    prom_url = os.getenv("PROMETHEUS_URL", "http://prometheus:9090").rstrip("/")
+    services: list[dict[str, Any]] = []
+
+    with httpx.Client(timeout=2.5) as client:
+        for svc, url in SERVICE_PROBE_URLS.items():
+            health_status = "unreachable"
+            deps: dict[str, Any] = {}
+            try:
+                if svc == "api-gateway":
+                    health_status = "ready"
+                else:
+                    r = client.get(url)
+                    data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+                    health_status = data.get("status", "ready" if r.status_code == 200 else "not_ready")
+                    deps = data.get("dependencies", {})
+            except Exception:
+                health_status = "unreachable"
+
+            metrics = _collect_prometheus_metrics(svc, prom_url)
+            services.append({
+                "service": svc,
+                "status": health_status,
+                "dependencies": deps,
+                "metrics": metrics,
+            })
+
+    sf = _get_session_factory()
+    db = sf()
+    try:
+        incidents = db.scalars(
+            select(IncidentRecord).where(
+                (IncidentRecord.tenant_id == user.tenant_id) | (IncidentRecord.tenant_id.is_(None))
+            )
+        ).all()
+        histories = db.scalars(
+            select(RecoveryHistory)
+            .join(IncidentRecord, RecoveryHistory.incident_id == IncidentRecord.id)
+            .where((IncidentRecord.tenant_id == user.tenant_id) | (IncidentRecord.tenant_id.is_(None)))
+        ).all()
+        anomalies = db.scalars(
+            select(AnomalyFinding).where(AnomalyFinding.tenant_id == user.tenant_id)
+        ).all()
+        escalations = db.scalars(
+            select(EscalationRecord).where(EscalationRecord.tenant_id == user.tenant_id)
+        ).all()
+
+        total_inc = len(incidents)
+        active_inc = sum(1 for i in incidents if i.status in {"open", "recovering"})
+        resolved_inc = sum(1 for i in incidents if i.status == "resolved")
+        failed_inc = sum(1 for i in incidents if i.status == "failed")
+
+        completed_hist = [h for h in histories if h.outcome in {"success", "failed"}]
+        success_hist = [h for h in completed_hist if h.outcome == "success"]
+        success_rate = round(len(success_hist) / len(completed_hist), 4) if completed_hist else None
+
+        recovery_durations = [
+            (h.completed_at - h.started_at).total_seconds()
+            for h in histories
+            if h.completed_at and h.started_at
+        ]
+        avg_recovery_sec = round(sum(recovery_durations) / len(recovery_durations), 3) if recovery_durations else None
+
+        det_latencies = [a.detection_latency_ms for a in anomalies if a.detection_latency_ms is not None]
+        median_detection_ms = round(statistics.median(det_latencies), 3) if det_latencies else None
+
+        return {
+            "tenant_id": user.tenant_id,
+            "services": services,
+            "stats": {
+                "total_incidents": total_inc,
+                "active_incidents": active_inc,
+                "resolved_incidents": resolved_inc,
+                "failed_incidents": failed_inc,
+                "open_escalations": sum(1 for e in escalations if e.status in {"open", "acknowledged"}),
+                "total_recovery_attempts": len(histories),
+                "recovery_success_rate": success_rate,
+                "avg_recovery_seconds": avg_recovery_sec,
+                "median_detection_ms": median_detection_ms,
+                "anomaly_findings_count": len(anomalies),
+            },
+        }
+    finally:
+        db.close()
+
+
+@router.get("/api/incidents")
+def list_incidents(user: DashboardUser = Depends(get_dashboard_user)):
+    sf = _get_session_factory()
+    db = sf()
+    try:
+        incidents = db.scalars(
+            select(IncidentRecord)
+            .where((IncidentRecord.tenant_id == user.tenant_id) | (IncidentRecord.tenant_id.is_(None)))
+            .order_by(IncidentRecord.id.desc())
+            .limit(50)
+        ).all()
+        out = []
+        for inc in incidents:
+            hists = db.scalars(
+                select(RecoveryHistory)
+                .where(RecoveryHistory.incident_id == inc.id)
+                .order_by(RecoveryHistory.id.desc())
+            ).all()
+            anoms = db.scalars(
+                select(AnomalyFinding)
+                .where(AnomalyFinding.incident_id == inc.id)
+                .order_by(AnomalyFinding.id.desc())
+            ).all()
+            out.append({
+                "id": inc.id,
+                "affected_service": inc.affected_service,
+                "failure_type": inc.failure_type,
+                "severity": inc.severity,
+                "status": inc.status,
+                "description": inc.description,
+                "detected_at": inc.detected_at,
+                "resolved_at": inc.resolved_at,
+                "recovery_history": [
+                    {
+                        "id": h.id,
+                        "action": h.recovery_action,
+                        "attempt": h.attempt_number,
+                        "target": h.target_resource,
+                        "outcome": h.outcome,
+                        "verification_status": h.verification_status,
+                        "details": h.details,
+                        "started_at": h.started_at,
+                        "completed_at": h.completed_at,
+                    }
+                    for h in hists
+                ],
+                "anomalies": [
+                    {
+                        "id": a.id,
+                        "detector": a.detector_source,
+                        "score": a.anomaly_score,
+                        "type": a.anomaly_type,
+                        "detection_latency_ms": a.detection_latency_ms,
+                    }
+                    for a in anoms
+                ],
+            })
+        return {"incidents": out}
+    finally:
+        db.close()
+
+
+@router.get("/api/decisions")
+def list_decisions(user: DashboardUser = Depends(get_dashboard_user)):
+    sf = _get_session_factory()
+    db = sf()
+    try:
+        rows = db.scalars(
+            select(RecoveryDecisionRecord)
+            .where((RecoveryDecisionRecord.tenant_id == user.tenant_id) | (RecoveryDecisionRecord.tenant_id.is_(None)))
+            .order_by(RecoveryDecisionRecord.id.desc())
+            .limit(50)
+        ).all()
+        return {
+            "decisions": [
+                {
+                    "id": r.id,
+                    "incident_id": r.incident_id,
+                    "target_service": r.target_service,
+                    "recommender_source": r.recommender_source,
+                    "model_name": r.model_name,
+                    "diagnosed_root_cause": r.diagnosed_root_cause,
+                    "recommended_action": r.recommended_action,
+                    "requested_replicas": r.requested_replicas,
+                    "confidence": r.confidence,
+                    "reasoning": r.reasoning,
+                    "supporting_evidence": json.loads(r.supporting_evidence_json or "[]"),
+                    "evidence": json.loads(r.evidence_json or "{}"),
+                    "recommendation_fingerprint": r.recommendation_fingerprint,
+                    "safety_approved": r.safety_approved,
+                    "safety_reasons": json.loads(r.safety_reasons_json or "[]"),
+                    "risks": json.loads(r.risks_json or "[]"),
+                    "approval_status": r.approval_status,
+                    "approved_by": r.approved_by,
+                    "execution_status": r.execution_status,
+                    "app_verification_status": r.app_verification_status,
+                    "outcome_verified": r.outcome_verified,
+                    "created_at": r.created_at,
+                }
+                for r in rows
+            ]
+        }
+    finally:
+        db.close()
+
+
+@router.post("/api/decisions/{decision_id}/approve")
+def approve_dashboard_decision(
+    decision_id: int,
+    body: DecisionActionRequest,
+    user: DashboardUser = Depends(get_dashboard_user),
+):
+    sf = _get_session_factory()
+    db = sf()
+    try:
+        rec = db.get(RecoveryDecisionRecord, decision_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="Decision not found")
+        if rec.tenant_id and rec.tenant_id != user.tenant_id:
+            raise HTTPException(status_code=403, detail="Cross-tenant access denied")
+    finally:
+        db.close()
+
+    try:
+        updated, raw_token = approve_decision(
+            decision_id=decision_id,
+            approved_by=user.email,
+            expected_fingerprint=body.fingerprint,
+            session_factory=sf,
+        )
+        logger.info("Dashboard decision #%s approved by %s (tenant=%s)", decision_id, user.email, user.tenant_id)
+        return {
+            "decision_id": updated.id,
+            "approval_status": updated.approval_status,
+            "approved_by": updated.approved_by,
+            "authorization_token": raw_token,
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/api/decisions/{decision_id}/reject")
+def reject_dashboard_decision(
+    decision_id: int,
+    user: DashboardUser = Depends(get_dashboard_user),
+):
+    sf = _get_session_factory()
+    db = sf()
+    try:
+        rec = db.get(RecoveryDecisionRecord, decision_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="Decision not found")
+        if rec.tenant_id and rec.tenant_id != user.tenant_id:
+            raise HTTPException(status_code=403, detail="Cross-tenant access denied")
+        if rec.execution_status != "not_executed":
+            raise HTTPException(status_code=400, detail="Decision already processed")
+        rec.approval_status = "rejected"
+        rec.approved_by = f"human:{user.email}"
+        rec.approved_at = datetime.now(timezone.utc)
+        db.commit()
+        logger.info("Dashboard decision #%s rejected by %s (tenant=%s)", decision_id, user.email, user.tenant_id)
+        return {"decision_id": rec.id, "approval_status": rec.approval_status}
+    finally:
+        db.close()
+
+
+@router.post("/api/decisions/{decision_id}/execute")
+def execute_dashboard_decision(
+    decision_id: int,
+    body: DecisionActionRequest,
+    user: DashboardUser = Depends(get_dashboard_user),
+):
+    sf = _get_session_factory()
+    db = sf()
+    policy_cfg = PolicyConfig()
+    try:
+        rec = db.get(RecoveryDecisionRecord, decision_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="Decision not found")
+        if rec.tenant_id and rec.tenant_id != user.tenant_id:
+            raise HTTPException(status_code=403, detail="Cross-tenant access denied")
+        pol = db.scalar(select(AutonomyPolicyRecord).where(AutonomyPolicyRecord.tenant_id == user.tenant_id))
+        if pol is not None:
+            if pol.kill_switch:
+                raise HTTPException(status_code=409, detail="Recovery kill switch is active for tenant")
+            policy_cfg = PolicyConfig(
+                cooldown_seconds=max(SERVER_MIN_COOLDOWN_SECONDS, min(pol.cooldown_seconds, SERVER_MAX_COOLDOWN_SECONDS)),
+                max_retries=max(1, min(pol.max_retries, SERVER_MAX_RETRIES)),
+                max_replicas=max(1, min(pol.max_replicas, SERVER_MAX_REPLICAS)),
+            )
+    finally:
+        db.close()
+
+    coord = RecoveryCoordinator(session_factory=sf, policy_config=policy_cfg)
+    res = execute_approved_decision(
+        decision_id=decision_id,
+        session_factory=sf,
+        coordinator=coord,
+        authorization_token=body.authorization_token,
+    )
+    logger.info("Dashboard execution triggered for decision #%s by %s: %s", decision_id, user.email, res.get("status") or res.get("coordinator_result"))
+    return res
+
+
+@router.get("/api/escalations")
+def list_dashboard_escalations(user: DashboardUser = Depends(get_dashboard_user)):
+    sf = _get_session_factory()
+    db = sf()
+    try:
+        rows = db.scalars(
+            select(EscalationRecord)
+            .where(EscalationRecord.tenant_id == user.tenant_id)
+            .order_by(EscalationRecord.id.desc())
+            .limit(50)
+        ).all()
+        return {
+            "escalations": [
+                {
+                    "id": e.id,
+                    "incident_id": e.incident_id,
+                    "severity": e.severity,
+                    "team": e.team,
+                    "target_service": e.target_service,
+                    "status": e.status,
+                    "assigned_to": e.assigned_to,
+                    "acknowledged_by": e.acknowledged_by,
+                    "acknowledged_at": e.acknowledged_at,
+                    "resolved_by": e.resolved_by,
+                    "human_verification_status": e.human_verification_status,
+                    "notification_status": e.notification_status,
+                    "summary": json.loads(e.summary_json or "{}"),
+                    "created_at": e.created_at,
+                }
+                for e in rows
+            ]
+        }
+    finally:
+        db.close()
+
+
+@router.post("/api/escalations/{escalation_id}/acknowledge")
+def ack_dashboard_escalation(escalation_id: int, user: DashboardUser = Depends(get_dashboard_user)):
+    try:
+        esc = acknowledge_escalation(escalation_id, user.tenant_id, user.email, _get_session_factory())
+        return {"id": esc.id, "status": esc.status, "acknowledged_by": esc.acknowledged_by}
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.post("/api/escalations/{escalation_id}/assign")
+def assign_dashboard_escalation(
+    escalation_id: int,
+    body: EscalationAssignRequest,
+    user: DashboardUser = Depends(get_dashboard_user),
+):
+    try:
+        esc = assign_escalation(escalation_id, user.tenant_id, body.assignee, user.email, _get_session_factory())
+        return {"id": esc.id, "assigned_to": esc.assigned_to}
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.post("/api/escalations/{escalation_id}/resolve")
+def resolve_dashboard_escalation(escalation_id: int, user: DashboardUser = Depends(get_dashboard_user)):
+    try:
+        esc = resolve_escalation(escalation_id, user.tenant_id, user.email, _get_session_factory())
+        return {"id": esc.id, "status": esc.status, "resolved_by": esc.resolved_by}
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.get("/api/policies")
+def get_dashboard_policies(user: DashboardUser = Depends(get_dashboard_user)):
+    sf = _get_session_factory()
+    db = sf()
+    try:
+        row = db.scalar(select(AutonomyPolicyRecord).where(AutonomyPolicyRecord.tenant_id == user.tenant_id))
+        if row is None:
+            return {
+                "tenant_id": user.tenant_id,
+                "autonomy_enabled": False,
+                "enabled_pairs": [],
+                "cooldown_seconds": 60,
+                "max_retries": 2,
+                "max_replicas": 5,
+                "kill_switch": False,
+                "server_limits": {
+                    "min_cooldown_seconds": SERVER_MIN_COOLDOWN_SECONDS,
+                    "max_cooldown_seconds": SERVER_MAX_COOLDOWN_SECONDS,
+                    "max_retries": SERVER_MAX_RETRIES,
+                    "max_replicas": SERVER_MAX_REPLICAS,
+                },
+            }
+        return {
+            "tenant_id": row.tenant_id,
+            "autonomy_enabled": row.autonomy_enabled,
+            "enabled_pairs": json.loads(row.enabled_pairs_json or "[]"),
+            "cooldown_seconds": row.cooldown_seconds,
+            "max_retries": row.max_retries,
+            "max_replicas": row.max_replicas,
+            "kill_switch": row.kill_switch,
+            "updated_by": row.updated_by,
+            "server_limits": {
+                "min_cooldown_seconds": SERVER_MIN_COOLDOWN_SECONDS,
+                "max_cooldown_seconds": SERVER_MAX_COOLDOWN_SECONDS,
+                "max_retries": SERVER_MAX_RETRIES,
+                "max_replicas": SERVER_MAX_REPLICAS,
+            },
+        }
+    finally:
+        db.close()
+
+
+@router.put("/api/policies")
+def update_dashboard_policies(
+    body: PolicyUpdateRequest,
+    user: DashboardUser = Depends(get_dashboard_user),
+):
+    # Server-enforced bounds: dashboard can tighten, never exceed backend maximums.
+    if body.cooldown_seconds < SERVER_MIN_COOLDOWN_SECONDS or body.cooldown_seconds > SERVER_MAX_COOLDOWN_SECONDS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"cooldown_seconds must be between {SERVER_MIN_COOLDOWN_SECONDS} and {SERVER_MAX_COOLDOWN_SECONDS}",
+        )
+    if body.max_retries < 1 or body.max_retries > SERVER_MAX_RETRIES:
+        raise HTTPException(status_code=400, detail=f"max_retries must be between 1 and {SERVER_MAX_RETRIES}")
+    if body.max_replicas < 1 or body.max_replicas > SERVER_MAX_REPLICAS:
+        raise HTTPException(status_code=400, detail=f"max_replicas must be between 1 and {SERVER_MAX_REPLICAS}")
+
+    for pair in body.enabled_pairs:
+        parts = [p.strip() for p in pair.split(":")]
+        if len(parts) != 3:
+            raise HTTPException(status_code=400, detail=f"Invalid pair format '{pair}'; expected fault:action:target")
+        fault, action, target = parts
+        if fault in ALWAYS_ESCALATE_FAULTS or (fault, action, target) not in RISK_POLICY_TABLE:
+            raise HTTPException(status_code=400, detail=f"Pair '{pair}' is not permitted by the server risk policy")
+
+    sf = _get_session_factory()
+    db = sf()
+    try:
+        row = db.scalar(select(AutonomyPolicyRecord).where(AutonomyPolicyRecord.tenant_id == user.tenant_id))
+        if row is None:
+            row = AutonomyPolicyRecord(tenant_id=user.tenant_id)
+            db.add(row)
+        row.autonomy_enabled = body.autonomy_enabled
+        row.enabled_pairs_json = json.dumps(body.enabled_pairs)
+        row.cooldown_seconds = body.cooldown_seconds
+        row.max_retries = body.max_retries
+        row.max_replicas = body.max_replicas
+        row.kill_switch = body.kill_switch
+        row.updated_by = user.email
+        db.commit()
+        db.refresh(row)
+        logger.info(
+            "Dashboard autonomy policy updated by %s (tenant=%s enabled=%s kill_switch=%s max_retries=%s max_replicas=%s)",
+            user.email,
+            user.tenant_id,
+            row.autonomy_enabled,
+            row.kill_switch,
+            row.max_retries,
+            row.max_replicas,
+        )
+        return {
+            "tenant_id": row.tenant_id,
+            "autonomy_enabled": row.autonomy_enabled,
+            "enabled_pairs": json.loads(row.enabled_pairs_json),
+            "cooldown_seconds": row.cooldown_seconds,
+            "max_retries": row.max_retries,
+            "max_replicas": row.max_replicas,
+            "kill_switch": row.kill_switch,
+            "updated_by": row.updated_by,
+        }
+    finally:
+        db.close()

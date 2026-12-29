@@ -1,19 +1,32 @@
 import json
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import select
 
 from backend.observability.incidents import (
+    AnomalyFinding,
     IncidentRecord,
     RecoveryDecisionRecord,
     RecoveryHistory,
 )
 from backend.recovery_coordinator.policies import PolicyConfig
+from backend.recovery_intelligence.anomaly import (
+    RuleAnomalyDetector,
+    get_trained_anomaly_detector,
+)
+from backend.recovery_intelligence.escalation import create_escalation
 from backend.recovery_intelligence.evidence import collect_incident_evidence
 from backend.recovery_intelligence.recommender import (
     LLMRecommender,
     RecoveryRecommendation,
+)
+from backend.recovery_intelligence.risk_policy import evaluate_risk_policy
+from backend.recovery_intelligence.safeguards import (
+    is_kill_switch_active,
+    issue_authorization,
+    record_circuit_breaker_outcome,
 )
 from backend.recovery_intelligence.safety import validate_recommendation
 from backend.recovery_intelligence.verifier import verify_application_outcome
@@ -33,6 +46,24 @@ def _get_recent_attempt_state(db, service_name: str, cfg: PolicyConfig) -> tuple
         .order_by(RecoveryHistory.started_at.desc())
     ).all()
     return len(histories), (histories[0].started_at if histories else None)
+
+
+def _get_incident_failed_attempts(db, incident_id: int) -> list[dict[str, Any]]:
+    rows = db.scalars(
+        select(RecoveryHistory)
+        .where(RecoveryHistory.incident_id == incident_id)
+        .order_by(RecoveryHistory.id.asc())
+    ).all()
+    return [
+        {
+            "action": r.recovery_action,
+            "attempt": r.attempt_number,
+            "outcome": r.outcome,
+            "verification_status": r.verification_status,
+            "details": r.details,
+        }
+        for r in rows
+    ]
 
 
 def recommend_for_incident(
@@ -64,12 +95,46 @@ def recommend_for_incident(
         max_retries=cfg.max_retries,
     )
 
+    ml_pred = None
+    rule_pred = None
+    chosen_pred = None
+    try:
+        ml_pred = get_trained_anomaly_detector().predict(
+            evidence.metrics,
+            evidence.k8s_state,
+            evidence.app_signals,
+        )
+        rule_pred = RuleAnomalyDetector().predict(
+            evidence.metrics,
+            evidence.k8s_state,
+            evidence.app_signals,
+        )
+        chosen_pred = ml_pred if ml_pred.is_anomaly else rule_pred
+        evidence = replace(
+            evidence,
+            ml_findings={
+                "ml_detector": {
+                    "is_anomaly": ml_pred.is_anomaly,
+                    "score": ml_pred.score,
+                    "anomaly_type": ml_pred.anomaly_type,
+                },
+                "rule_baseline": {
+                    "is_anomaly": rule_pred.is_anomaly,
+                    "score": rule_pred.score,
+                    "anomaly_type": rule_pred.anomaly_type,
+                },
+            },
+        )
+    except Exception:
+        chosen_pred = None
+
     recommendation = rec_engine.recommend(evidence, allow_rule_fallback=allow_rule_fallback)
 
     db = session_factory()
     try:
         incident = db.get(IncidentRecord, incident_id)
         active = incident is not None and incident.status in {"open", "recovering"}
+        tenant_id = incident.tenant_id if incident is not None else None
         attempt_count, last_attempt_at = _get_recent_attempt_state(db, evidence.affected_service, cfg)
 
         safety = validate_recommendation(
@@ -83,6 +148,7 @@ def recommend_for_incident(
         )
 
         record = RecoveryDecisionRecord(
+            tenant_id=tenant_id,
             incident_id=incident_id,
             recommender_source=recommendation.recommender_source,
             model_name=recommendation.model_name,
@@ -105,6 +171,27 @@ def recommend_for_incident(
         db.add(record)
         db.commit()
         db.refresh(record)
+
+        if chosen_pred is not None:
+            try:
+                db.add(
+                    AnomalyFinding(
+                        tenant_id=tenant_id or "default",
+                        affected_service=evidence.affected_service,
+                        detector_source=chosen_pred.detector_source,
+                        anomaly_score=chosen_pred.score,
+                        is_anomaly=chosen_pred.is_anomaly,
+                        anomaly_type=chosen_pred.anomaly_type,
+                        metrics_json=json.dumps(evidence.metrics, default=str),
+                        detection_latency_ms=chosen_pred.detection_latency_ms,
+                        incident_id=incident_id,
+                    )
+                )
+                db.commit()
+            except Exception:
+                db.rollback()
+
+        db.refresh(record)
         return record
     finally:
         db.close()
@@ -115,12 +202,17 @@ def approve_decision(
     approved_by: str,
     expected_fingerprint: str,
     session_factory,
-) -> RecoveryDecisionRecord:
-    """Explicit human approval bound to the exact recommendation fingerprint."""
+    policy_config: PolicyConfig | None = None,
+) -> tuple[RecoveryDecisionRecord, str]:
+    """Explicit human approval that ALSO passes deterministic safety and issues a single-use authorization token.
+
+    Returns (updated_decision_record, raw_authorization_token).
+    """
     actor = approved_by.strip()
     if not actor:
         raise ValueError("approved_by must be non-empty")
 
+    cfg = policy_config or PolicyConfig()
     db = session_factory()
     try:
         record = db.get(RecoveryDecisionRecord, decision_id)
@@ -137,13 +229,36 @@ def approve_decision(
         if record.execution_status != "not_executed":
             raise ValueError(f"Decision {decision_id} has already been processed ({record.execution_status}).")
 
+        risk = evaluate_risk_policy(
+            fault=record.diagnosed_root_cause,
+            action=record.recommended_action,
+            target=record.target_service,
+            recommender_source=record.recommender_source,
+            enabled_pairs=set(),
+            autonomy_enabled=False,
+        )
+
         record.approval_status = "approved"
-        record.approved_by = actor
+        record.approved_by = f"human:{actor}"
         record.approved_at = datetime.now(timezone.utc)
         record.approved_fingerprint = expected_fingerprint
         db.commit()
         db.refresh(record)
-        return record
+
+        issued = issue_authorization(
+            db=db,
+            decision_id=record.id,
+            incident_id=record.incident_id,
+            action=record.recommended_action,
+            target_service=record.target_service,
+            requested_replicas=record.requested_replicas,
+            evidence_fingerprint=record.evidence_fingerprint,
+            risk_policy_version=risk.policy_version,
+            risk_level=risk.risk_level,
+            authorized_by=f"human:{actor}",
+        )
+        db.refresh(record)
+        return record, issued.raw_token
     finally:
         db.close()
 
@@ -152,6 +267,7 @@ def execute_approved_decision(
     decision_id: int,
     session_factory,
     coordinator,
+    authorization_token: str | None = None,
     prometheus_url: str | None = None,
     logs: list[str] | None = None,
     metrics_override: dict[str, Any] | None = None,
@@ -160,9 +276,13 @@ def execute_approved_decision(
     post_metrics_override: dict[str, Any] | None = None,
     post_k8s_state_override: dict[str, Any] | None = None,
     post_app_signals_override: dict[str, Any] | None = None,
+    notify_fn=None,
 ) -> dict[str, Any]:
-    """Revalidate immediately before execution and delegate solely to RecoveryCoordinator."""
+    """Revalidate immediately before execution, consume authorization, delegate to Coordinator, verify app outcome."""
     cfg = coordinator.policy_config
+
+    if is_kill_switch_active():
+        return {"decision_id": decision_id, "status": "denied", "reason": "RECOVERY_KILL_SWITCH is active."}
 
     db = session_factory()
     try:
@@ -171,13 +291,16 @@ def execute_approved_decision(
             raise ValueError(f"Decision {decision_id} not found")
 
         if record.approval_status != "approved" or not record.approved_fingerprint:
-            return {"decision_id": decision_id, "status": "denied", "reason": "Explicit human approval is required."}
+            return {"decision_id": decision_id, "status": "denied", "reason": "Explicit authorization is required."}
 
         if record.approved_fingerprint != record.recommendation_fingerprint:
             return {"decision_id": decision_id, "status": "denied", "reason": "Approval does not match current recommendation fingerprint."}
 
         if record.execution_status != "not_executed":
             return {"decision_id": decision_id, "status": "skipped", "reason": f"Already {record.execution_status}."}
+
+        if not authorization_token:
+            return {"decision_id": decision_id, "status": "denied", "reason": "Single-use authorization_token is required."}
 
         incident = db.get(IncidentRecord, record.incident_id)
         incident_active = incident is not None and incident.status in {"open", "recovering"}
@@ -199,7 +322,6 @@ def execute_approved_decision(
     finally:
         db.close()
 
-    # Re-collect fresh operational evidence right before execution to reject stale recommendations.
     fresh_evidence = collect_incident_evidence(
         incident_id=incident_id,
         session_factory=session_factory,
@@ -239,16 +361,33 @@ def execute_approved_decision(
             "reasons": revalidation.reasons,
         }
 
-    # Sole execution authority: existing RecoveryCoordinator.
+    # Sole execution authority: RecoveryCoordinator (atomically consumes authorization token).
     coord_result = coordinator.process_incident(
         incident_id,
         approved_action=rec.recommended_action,
         approved_replicas=rec.requested_replicas,
         decision_id=decision_id,
         approved_fingerprint=rec.fingerprint(incident_id),
+        authorization_token=authorization_token,
+        evidence_fingerprint=fresh_evidence.evidence_fingerprint(),
     )
 
     pod_ready = coord_result.get("outcome") == "success" and coord_result.get("verification_status") == "passed"
+    coord_executed = "outcome" in coord_result
+
+    if not coord_executed:
+        db = session_factory()
+        try:
+            r = db.get(RecoveryDecisionRecord, decision_id)
+            r.execution_status = coord_result.get("status", "denied")
+            db.commit()
+        finally:
+            db.close()
+        return {
+            "decision_id": decision_id,
+            "status": "denied",
+            "coordinator_result": coord_result,
+        }
 
     post_evidence = collect_incident_evidence(
         incident_id=incident_id,
@@ -264,9 +403,16 @@ def execute_approved_decision(
     )
     app_outcome = verify_application_outcome(post_evidence, pod_ready=pod_ready, pre_evidence=fresh_evidence)
 
+    should_escalate = False
+    escalation_reason = ""
+    attempted_list: list[dict[str, Any]] = []
+    tenant_id = "default"
+
     db = session_factory()
     try:
         r = db.get(RecoveryDecisionRecord, decision_id)
+        inc = db.get(IncidentRecord, incident_id)
+        tenant_id = (inc.tenant_id if inc and inc.tenant_id else "default")
         latest_hist = db.scalar(
             select(RecoveryHistory)
             .where(RecoveryHistory.incident_id == incident_id)
@@ -279,21 +425,189 @@ def execute_approved_decision(
         r.app_verification_json = json.dumps(app_outcome.to_dict())
         r.outcome_verified = app_outcome.verified
 
-        # If pods came up ready but app-level outcome failed (false recovery), reopen incident & mark history failed.
-        if pod_ready and not app_outcome.verified and app_outcome.status == "failed":
-            inc = db.get(IncidentRecord, incident_id)
+        if app_outcome.verified and app_outcome.status == "passed":
             if inc is not None:
-                inc.status = "open"
-                inc.resolved_at = None
-            if latest_hist is not None:
-                latest_hist.verification_status = "failed"
+                inc.status = "resolved"
+                inc.resolved_at = datetime.now(timezone.utc)
+            record_circuit_breaker_outcome(db, rec.target_service, success=True)
+        else:
+            # Never falsely resolve incident on failed or inconclusive verification.
+            if latest_hist is not None and pod_ready:
+                latest_hist.outcome = "failed"
+                latest_hist.verification_status = app_outcome.status
                 latest_hist.details = app_outcome.summary
+            record_circuit_breaker_outcome(db, rec.target_service, success=False, reason=app_outcome.summary)
+
+            attempted_list = _get_incident_failed_attempts(db, incident_id)
+            failed_count = sum(1 for a in attempted_list if a["outcome"] == "failed")
+            if inc is not None:
+                if failed_count >= 2:
+                    inc.status = "failed"
+                    should_escalate = True
+                    escalation_reason = f"Recovery failed {failed_count} times: {app_outcome.summary}"
+                else:
+                    inc.status = "open"
+                    inc.resolved_at = None
         db.commit()
     finally:
         db.close()
+
+    escalation_id = None
+    if should_escalate:
+        esc = create_escalation(
+            incident_id=incident_id,
+            session_factory=session_factory,
+            reason=escalation_reason,
+            diagnosed_root_cause=rec.diagnosed_root_cause,
+            evidence=post_evidence.to_sanitized_dict(),
+            rejected_actions=[rec.recommended_action],
+            attempted_recoveries=attempted_list,
+            decision_id=decision_id,
+            tenant_id=tenant_id,
+            notify_fn=notify_fn,
+        )
+        escalation_id = esc.id
 
     return {
         "decision_id": decision_id,
         "coordinator_result": coord_result,
         "app_verification": app_outcome.to_dict(),
+        "escalation_id": escalation_id,
     }
+
+
+def run_autonomous_recovery(
+    incident_id: int,
+    session_factory,
+    coordinator,
+    recommender: LLMRecommender | None = None,
+    prometheus_url: str | None = None,
+    logs: list[str] | None = None,
+    metrics_override: dict[str, Any] | None = None,
+    k8s_state_override: dict[str, Any] | None = None,
+    app_signals_override: dict[str, Any] | None = None,
+    post_metrics_override: dict[str, Any] | None = None,
+    post_k8s_state_override: dict[str, Any] | None = None,
+    post_app_signals_override: dict[str, Any] | None = None,
+    enabled_pairs: set[tuple[str, str, str]] | None = None,
+    autonomy_enabled: bool | None = None,
+    allow_rule_fallback: bool = True,
+    notify_fn=None,
+) -> dict[str, Any]:
+    """Single Phase 5 autonomous pipeline:
+    evidence -> AI recommendation -> deterministic safety -> versioned risk policy
+    -> (single-use authorization -> RecoveryCoordinator -> app verification) OR escalate.
+    """
+    cfg = coordinator.policy_config
+
+    if is_kill_switch_active():
+        return {"incident_id": incident_id, "status": "escalated", "reason": "RECOVERY_KILL_SWITCH is active."}
+
+    decision = recommend_for_incident(
+        incident_id=incident_id,
+        session_factory=session_factory,
+        recommender=recommender,
+        k8s_client=coordinator.k8s_client,
+        policy_config=cfg,
+        prometheus_url=prometheus_url,
+        logs=logs,
+        metrics_override=metrics_override,
+        k8s_state_override=k8s_state_override,
+        app_signals_override=app_signals_override,
+        allow_rule_fallback=allow_rule_fallback,
+    )
+
+    ev_dict = json.loads(decision.evidence_json or "{}")
+    db_conns = float((ev_dict.get("app_signals") or {}).get("db_connections_pct", 0) or 0)
+    ext_fail = float((ev_dict.get("metrics") or {}).get("external_api_failure_rate", 0) or 0)
+    deps_healthy = db_conns < 85 and ext_fail < 0.2
+
+    risk = evaluate_risk_policy(
+        fault=decision.diagnosed_root_cause,
+        action=decision.recommended_action,
+        target=decision.target_service,
+        recommender_source=decision.recommender_source,
+        enabled_pairs=enabled_pairs,
+        autonomy_enabled=autonomy_enabled,
+        dependencies_healthy=deps_healthy,
+    )
+
+    # Escalate if safety rejected OR risk policy requires escalation (fail-closed default).
+    if not decision.safety_approved or risk.requires_escalation or not risk.autonomy_eligible:
+        safety_reasons = json.loads(decision.safety_reasons_json or "[]")
+        esc_reason = risk.reason if decision.safety_approved else "; ".join(safety_reasons)
+        db = session_factory()
+        try:
+            attempted = _get_incident_failed_attempts(db, incident_id)
+            inc = db.get(IncidentRecord, incident_id)
+            tenant_id = inc.tenant_id if inc and inc.tenant_id else "default"
+        finally:
+            db.close()
+
+        esc = create_escalation(
+            incident_id=incident_id,
+            session_factory=session_factory,
+            reason=esc_reason,
+            diagnosed_root_cause=decision.diagnosed_root_cause,
+            evidence=json.loads(decision.evidence_json or "{}"),
+            rejected_actions=[decision.recommended_action] if not decision.safety_approved else [],
+            attempted_recoveries=attempted,
+            decision_id=decision.id,
+            tenant_id=tenant_id,
+            notify_fn=notify_fn,
+        )
+        return {
+            "incident_id": incident_id,
+            "decision_id": decision.id,
+            "status": "escalated",
+            "escalation_id": esc.id,
+            "risk_level": risk.risk_level,
+            "risk_policy_version": risk.policy_version,
+            "reason": esc_reason,
+        }
+
+    # Authorize autonomously under the versioned deterministic risk policy (never AI confidence).
+    db = session_factory()
+    try:
+        r = db.get(RecoveryDecisionRecord, decision.id)
+        r.approval_status = "approved"
+        r.approved_by = f"autonomy:{risk.policy_version}"
+        r.approved_at = datetime.now(timezone.utc)
+        r.approved_fingerprint = r.recommendation_fingerprint
+        db.commit()
+
+        issued = issue_authorization(
+            db=db,
+            decision_id=r.id,
+            incident_id=r.incident_id,
+            action=r.recommended_action,
+            target_service=r.target_service,
+            requested_replicas=r.requested_replicas,
+            evidence_fingerprint=r.evidence_fingerprint,
+            risk_policy_version=risk.policy_version,
+            risk_level=risk.risk_level,
+            authorized_by=f"autonomy:{risk.policy_version}",
+        )
+    finally:
+        db.close()
+
+    exec_res = execute_approved_decision(
+        decision_id=decision.id,
+        session_factory=session_factory,
+        coordinator=coordinator,
+        authorization_token=issued.raw_token,
+        prometheus_url=prometheus_url,
+        logs=logs,
+        metrics_override=metrics_override,
+        k8s_state_override=k8s_state_override,
+        app_signals_override=app_signals_override,
+        post_metrics_override=post_metrics_override,
+        post_k8s_state_override=post_k8s_state_override,
+        post_app_signals_override=post_app_signals_override,
+        notify_fn=notify_fn,
+    )
+    if exec_res.get("status") not in {"denied", "rejected", "skipped"}:
+        exec_res["status"] = "autonomous_executed"
+    exec_res["risk_level"] = risk.risk_level
+    exec_res["risk_policy_version"] = risk.policy_version
+    return exec_res

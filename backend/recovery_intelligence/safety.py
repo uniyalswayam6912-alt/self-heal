@@ -72,8 +72,16 @@ def validate_recommendation(
         risks.append("Infrastructure targets (db, redis, kafka) must not be modified by automated recovery.")
         return SafetyAssessment(approved_for_execution=False, reasons=reasons, risks=risks)
 
-    # Check K8s replica constraints before calling Coordinator policy.
+    # Check K8s replica and rolling availability constraints before calling Coordinator policy.
     current_replicas = evidence.k8s_state.get("replicas")
+    ready_replicas = evidence.k8s_state.get("ready_replicas")
+
+    if action == "restart_pod" and current_replicas is not None and ready_replicas is not None:
+        if int(current_replicas) < 2 or int(ready_replicas) < 1:
+            reasons.append(
+                f"Low-risk restart_pod requires at least 2 replicas with >=1 healthy replica remaining (got {ready_replicas}/{current_replicas})."
+            )
+
     if action == "scale_deployment":
         if recommendation.requested_replicas is None:
             reasons.append("scale_deployment requires an explicit requested_replicas integer.")

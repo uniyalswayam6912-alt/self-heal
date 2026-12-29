@@ -265,16 +265,16 @@ def test_human_approval_required_fingerprint_bound_and_stale_rejected():
         session_factory=SessionLocal,
         recommender=rec_engine,
         metrics_override={"job_failure_rate": 0.4},
-        k8s_state_override={"replicas": 1, "ready_replicas": 0},
+        k8s_state_override={"replicas": 2, "ready_replicas": 1},
         app_signals_override={},
         logs=["ERROR worker exited unexpectedly"],
     )
-    assert decision.recommender_source == "rule_fallback"
-    assert decision.recommended_action == "restart_deployment"
+    assert decision.recommender_source == "rule_based"
+    assert decision.recommended_action == "restart_pod"
     assert decision.safety_approved is True
 
     mock_k8s = MagicMock()
-    mock_k8s.restart_deployment.return_value = "deployment/background-job-worker"
+    mock_k8s.restart_pod.return_value = "pod/background-job-worker-0"
     coord = RecoveryCoordinator(
         session_factory=SessionLocal,
         k8s_client=mock_k8s,
@@ -285,29 +285,31 @@ def test_human_approval_required_fingerprint_bound_and_stale_rejected():
     # Without human approval -> denied
     denied = execute_approved_decision(decision.id, SessionLocal, coord)
     assert denied["status"] == "denied"
-    mock_k8s.restart_deployment.assert_not_called()
+    mock_k8s.restart_pod.assert_not_called()
 
     # Wrong fingerprint -> rejected
     with pytest.raises(ValueError, match="fingerprint mismatch"):
         approve_decision(decision.id, "operator", "wrong-fingerprint", SessionLocal)
 
-    # Approve exact fingerprint
-    approved = approve_decision(decision.id, "operator", decision.recommendation_fingerprint, SessionLocal)
+    # Approve exact fingerprint -> issues single-use authorization token
+    approved, auth_token = approve_decision(decision.id, "operator", decision.recommendation_fingerprint, SessionLocal)
     assert approved.approval_status == "approved"
+    assert auth_token
 
     # Stale state at execution time -> rejected
     stale = execute_approved_decision(
         decision.id,
         SessionLocal,
         coord,
+        authorization_token=auth_token,
         metrics_override={"job_failure_rate": 0.0, "http_error_rate": 0.0},
-        k8s_state_override={"replicas": 1, "ready_replicas": 1},
+        k8s_state_override={"replicas": 2, "ready_replicas": 2},
         app_signals_override={},
         logs=[],
     )
     assert stale["status"] == "rejected"
     assert any("stale" in r.lower() for r in stale["reasons"])
-    mock_k8s.restart_deployment.assert_not_called()
+    mock_k8s.restart_pod.assert_not_called()
 
 
 def test_app_level_verification_detects_false_recovery_and_records_verified_outcomes():
@@ -335,14 +337,14 @@ def test_app_level_verification_detects_false_recovery_and_records_verified_outc
         session_factory=SessionLocal,
         recommender=LLMRecommender(api_key=""),
         metrics_override={"job_failure_rate": 0.4},
-        k8s_state_override={"replicas": 1, "ready_replicas": 0},
+        k8s_state_override={"replicas": 2, "ready_replicas": 1},
         app_signals_override={},
         logs=["ERROR worker exited unexpectedly"],
     )
-    approve_decision(decision.id, "operator", decision.recommendation_fingerprint, SessionLocal)
+    _, auth_token = approve_decision(decision.id, "operator", decision.recommendation_fingerprint, SessionLocal)
 
     mock_k8s = MagicMock()
-    mock_k8s.restart_deployment.return_value = "deployment/background-job-worker"
+    mock_k8s.restart_pod.return_value = "pod/background-job-worker-0"
     coord = RecoveryCoordinator(
         session_factory=SessionLocal,
         k8s_client=mock_k8s,
@@ -354,12 +356,13 @@ def test_app_level_verification_detects_false_recovery_and_records_verified_outc
         decision.id,
         SessionLocal,
         coord,
+        authorization_token=auth_token,
         metrics_override={"job_failure_rate": 0.4},
-        k8s_state_override={"replicas": 1, "ready_replicas": 0},
+        k8s_state_override={"replicas": 2, "ready_replicas": 1},
         app_signals_override={},
         logs=["ERROR worker exited unexpectedly"],
         post_metrics_override={"job_failure_rate": 0.0, "kafka_consumer_lag": 2, "http_error_rate": 0.0},
-        post_k8s_state_override={"replicas": 1, "ready_replicas": 1},
+        post_k8s_state_override={"replicas": 2, "ready_replicas": 2},
         post_app_signals_override={"jobs_by_status": {"queued": 1, "completed": 5}, "duplicate_notification_events": 0},
     )
     assert res["coordinator_result"]["outcome"] == "success"
@@ -367,7 +370,7 @@ def test_app_level_verification_detects_false_recovery_and_records_verified_outc
 
     verified = get_verified_outcomes(SessionLocal, affected_service="background-job-worker")
     assert len(verified) == 1
-    assert verified[0]["recommended_action"] == "restart_deployment"
+    assert verified[0]["recommended_action"] == "restart_pod"
 
 
 def test_rule_baseline_covers_all_five_scenarios():
@@ -388,7 +391,7 @@ def test_coordinator_blocks_direct_approved_action_bypass():
         session_factory=SessionLocal,
         recommender=LLMRecommender(api_key=""),
         metrics_override={"job_failure_rate": 0.4},
-        k8s_state_override={"replicas": 1, "ready_replicas": 0},
+        k8s_state_override={"replicas": 2, "ready_replicas": 1},
         app_signals_override={},
         logs=["ERROR worker exited unexpectedly"],
     )
@@ -402,13 +405,13 @@ def test_coordinator_blocks_direct_approved_action_bypass():
     )
 
     # 1. Missing decision_id / fingerprint
-    r1 = coord.process_incident(inc_id, approved_action="restart_deployment")
+    r1 = coord.process_incident(inc_id, approved_action="restart_pod")
     assert r1["status"] == "denied"
 
     # 2. Unapproved decision
     r2 = coord.process_incident(
         inc_id,
-        approved_action="restart_deployment",
+        approved_action="restart_pod",
         decision_id=decision.id,
         approved_fingerprint=decision.recommendation_fingerprint,
     )
@@ -418,7 +421,7 @@ def test_coordinator_blocks_direct_approved_action_bypass():
     approve_decision(decision.id, "operator", decision.recommendation_fingerprint, SessionLocal)
     r3 = coord.process_incident(
         inc_id,
-        approved_action="restart_pod",
+        approved_action="restart_deployment",
         decision_id=decision.id,
         approved_fingerprint=decision.recommendation_fingerprint,
     )

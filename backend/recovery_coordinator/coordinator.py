@@ -18,7 +18,6 @@ from backend.recovery_coordinator.k8s_client import KubernetesRecoveryClient
 from backend.recovery_coordinator.policies import (
     PolicyConfig,
     evaluate_policy,
-    select_recovery_action,
 )
 from backend.recovery_coordinator.verifier import SERVICE_HEALTH_URLS, verify_service_health
 
@@ -33,6 +32,13 @@ def _build_session_factory():
 
 
 class RecoveryCoordinator:
+    """Sole Kubernetes execution authority.
+
+    Every application recovery MUST pass through Phase 5 safety validation and hold
+    a single-use, short-lived RecoveryAuthorization token issued by the safety layer.
+    Legacy direct Phase 4 execution without authorization is disabled.
+    """
+
     def __init__(
         self,
         session_factory,
@@ -51,7 +57,6 @@ class RecoveryCoordinator:
         """Check Prometheus active alerts and service health endpoints to open incidents."""
         detected: list[dict] = []
 
-        # 1. Check Prometheus firing alerts if reachable.
         try:
             with httpx.Client(timeout=3.0) as client:
                 resp = client.get(f"{self.prometheus_url}/api/v1/alerts")
@@ -73,7 +78,6 @@ class RecoveryCoordinator:
         except Exception:
             logger.debug("Prometheus alert poll unavailable", exc_info=True)
 
-        # 2. Direct health check probe across HTTP services.
         with httpx.Client(timeout=3.0) as client:
             for svc, url in SERVICE_HEALTH_URLS.items():
                 try:
@@ -154,15 +158,105 @@ class RecoveryCoordinator:
         approved_replicas: int | None = None,
         decision_id: int | None = None,
         approved_fingerprint: str | None = None,
+        authorization_token: str | None = None,
+        evidence_fingerprint: str | None = None,
     ) -> dict:
+        """Execute an authorized recovery action. Rejects any call without a valid Phase 5 authorization."""
+        from backend.recovery_intelligence.evidence import OperationalEvidence
+        from backend.recovery_intelligence.recommender import RecoveryRecommendation
+        from backend.recovery_intelligence.safeguards import (
+            acquire_target_lock,
+            check_circuit_breaker,
+            check_global_rate_limit,
+            consume_authorization_atomically,
+            is_kill_switch_active,
+            record_circuit_breaker_outcome,
+            release_target_lock,
+        )
+        from backend.recovery_intelligence.safety import validate_recommendation
+
+        if is_kill_switch_active():
+            return {
+                "incident_id": incident_id,
+                "status": "denied",
+                "reason": "RECOVERY_KILL_SWITCH is active; all recovery executions halted",
+            }
+
+        # No legacy bypass allowed: every execution requires Phase 5 decision + single-use authorization token.
+        if (
+            approved_action is None
+            or decision_id is None
+            or not approved_fingerprint
+            or not authorization_token
+        ):
+            return {
+                "incident_id": incident_id,
+                "status": "denied",
+                "reason": "Direct unauthenticated/legacy execution blocked: Phase 5 decision_id, approved_action, approved_fingerprint, and authorization_token are required",
+            }
+
         db = self.session_factory()
+        lock_acquired = False
+        locked_target: str | None = None
         try:
             incident = db.get(IncidentRecord, incident_id)
             if incident is None or incident.status in {"resolved", "failed"}:
                 return {"incident_id": incident_id, "status": "skipped"}
 
-            # Evaluate cooldown and retry limits across recent incidents for this service
-            # (survives coordinator restarts and prevents bypass via repeated incidents).
+            target = incident.affected_service
+
+            # Max 2 failed attempts per incident (hard safety cap).
+            incident_failed_attempts = db.scalars(
+                select(RecoveryHistory).where(
+                    RecoveryHistory.incident_id == incident.id,
+                    RecoveryHistory.outcome == "failed",
+                )
+            ).all()
+            if len(incident_failed_attempts) >= 2:
+                incident.status = "failed"
+                db.commit()
+                return {
+                    "incident_id": incident.id,
+                    "status": "denied",
+                    "reason": "Maximum failed recovery attempts (2) reached for this incident",
+                }
+
+            # Global rate limit check.
+            rate_ok, rate_reason = check_global_rate_limit(db)
+            if not rate_ok:
+                return {"incident_id": incident.id, "status": "denied", "reason": rate_reason}
+
+            # Circuit breaker check.
+            cb_ok, cb_reason = check_circuit_breaker(db, target)
+            if not cb_ok:
+                return {"incident_id": incident.id, "status": "denied", "reason": cb_reason}
+
+            # Verify Phase 5 decision record.
+            record = db.get(RecoveryDecisionRecord, decision_id)
+            if record is None or record.incident_id != incident.id:
+                return {
+                    "incident_id": incident.id,
+                    "status": "denied",
+                    "reason": "RecoveryDecisionRecord missing or does not belong to incident",
+                }
+            if (
+                record.approval_status != "approved"
+                or not record.safety_approved
+                or record.recommended_action != approved_action
+                or record.target_service != target
+                or record.requested_replicas != approved_replicas
+                or record.recommendation_fingerprint != approved_fingerprint
+                or record.approved_fingerprint != approved_fingerprint
+            ):
+                return {
+                    "incident_id": incident.id,
+                    "status": "denied",
+                    "reason": "Decision is unapproved, safety-rejected, or mismatched",
+                }
+
+            effective_ev_fp = evidence_fingerprint or record.evidence_fingerprint
+
+            # Cross-incident cooldown & retry limits.
             window_cutoff = datetime.now(timezone.utc) - timedelta(
                 seconds=max(self.policy_config.cooldown_seconds * max(self.policy_config.max_retries, 1), 300)
             )
@@ -170,7 +264,7 @@ class RecoveryCoordinator:
                 select(RecoveryHistory)
                 .join(IncidentRecord, RecoveryHistory.incident_id == IncidentRecord.id)
                 .where(
-                    IncidentRecord.affected_service == incident.affected_service,
+                    IncidentRecord.affected_service == target,
                     RecoveryHistory.started_at >= window_cutoff,
                 )
                 .order_by(RecoveryHistory.started_at.desc())
@@ -179,104 +273,94 @@ class RecoveryCoordinator:
             attempt_count = len(histories)
             last_attempt_at = histories[0].started_at if histories else None
 
-            if approved_action is not None:
-                if decision_id is None or not approved_fingerprint:
-                    return {
-                        "incident_id": incident.id,
-                        "status": "denied",
-                        "reason": "approved_action requires decision_id and approved_fingerprint",
-                    }
-                record = db.get(RecoveryDecisionRecord, decision_id)
-                if record is None or record.incident_id != incident.id:
-                    return {
-                        "incident_id": incident.id,
-                        "status": "denied",
-                        "reason": "RecoveryDecisionRecord missing or does not belong to incident",
-                    }
-                if (
-                    record.approval_status != "approved"
-                    or not record.safety_approved
-                    or record.recommended_action != approved_action
-                    or record.requested_replicas != approved_replicas
-                    or record.recommendation_fingerprint != approved_fingerprint
-                    or record.approved_fingerprint != approved_fingerprint
-                ):
-                    return {
-                        "incident_id": incident.id,
-                        "status": "denied",
-                        "reason": "Decision is unapproved, safety-rejected, or mismatched",
-                    }
+            # Re-run deterministic safety validation immediately before execution.
+            ev_dict = json.loads(record.evidence_json or "{}")
+            ev_obj = OperationalEvidence(**ev_dict)
+            rec_obj = RecoveryRecommendation(
+                diagnosed_root_cause=record.diagnosed_root_cause,
+                recommended_action=record.recommended_action,
+                target_service=record.target_service,
+                requested_replicas=record.requested_replicas,
+                confidence=record.confidence,
+                reasoning=record.reasoning,
+                supporting_evidence=json.loads(record.supporting_evidence_json or "[]"),
+                recommender_source=record.recommender_source,
+                model_name=record.model_name,
+                evidence_fingerprint=record.evidence_fingerprint,
+            )
+            safety = validate_recommendation(
+                recommendation=rec_obj,
+                evidence=ev_obj,
+                attempt_count=attempt_count,
+                last_attempt_at=last_attempt_at,
+                config=self.policy_config,
+                current_evidence_fingerprint=effective_ev_fp,
+                incident_active=incident.status in {"open", "recovering"},
+            )
+            if not safety.approved_for_execution:
+                return {
+                    "incident_id": incident.id,
+                    "status": "denied",
+                    "reason": "; ".join(safety.reasons),
+                }
 
-                from backend.recovery_intelligence.evidence import OperationalEvidence
-                from backend.recovery_intelligence.recommender import RecoveryRecommendation
-                from backend.recovery_intelligence.safety import validate_recommendation
-
-                ev_dict = json.loads(record.evidence_json or "{}")
-                ev_obj = OperationalEvidence(**ev_dict)
-                rec_obj = RecoveryRecommendation(
-                    diagnosed_root_cause=record.diagnosed_root_cause,
-                    recommended_action=record.recommended_action,
-                    target_service=record.target_service,
-                    requested_replicas=record.requested_replicas,
-                    confidence=record.confidence,
-                    reasoning=record.reasoning,
-                    supporting_evidence=json.loads(record.supporting_evidence_json or "[]"),
-                    recommender_source=record.recommender_source,
-                    model_name=record.model_name,
-                    evidence_fingerprint=record.evidence_fingerprint,
-                )
-                safety = validate_recommendation(
-                    recommendation=rec_obj,
-                    evidence=ev_obj,
-                    attempt_count=attempt_count,
-                    last_attempt_at=last_attempt_at,
-                    config=self.policy_config,
-                    current_evidence_fingerprint=ev_obj.evidence_fingerprint(),
-                    incident_active=incident.status in {"open", "recovering"},
-                )
-                if not safety.approved_for_execution:
-                    return {
-                        "incident_id": incident.id,
-                        "status": "denied",
-                        "reason": "; ".join(safety.reasons),
-                    }
-
-            action = approved_action if approved_action is not None else select_recovery_action(incident.failure_type)
-            requested_replicas = None
+            action = approved_action
+            requested_replicas = approved_replicas
             if action == "scale_deployment":
-                current_replicas = self.k8s_client.get_deployment_replicas(incident.affected_service)
+                current_replicas = self.k8s_client.get_deployment_replicas(target)
                 if current_replicas >= self.policy_config.max_replicas:
                     return {
                         "incident_id": incident.id,
                         "status": "denied",
                         "reason": f"Already at max_replicas ({current_replicas}/{self.policy_config.max_replicas})",
                     }
-                requested_replicas = approved_replicas if approved_replicas is not None else (current_replicas + 1)
+                if requested_replicas is None:
+                    requested_replicas = current_replicas + 1
 
             decision = evaluate_policy(
-                affected_service=incident.affected_service,
+                affected_service=target,
                 action=action,
                 attempt_count=attempt_count,
                 last_attempt_at=last_attempt_at,
                 requested_replicas=requested_replicas,
                 config=self.policy_config,
             )
-
             if not decision.approved:
                 if attempt_count >= self.policy_config.max_retries:
                     incident.status = "failed"
                     db.commit()
-                logger.info(
-                    "Recovery skipped for incident #%s (%s): %s",
-                    incident.id,
-                    incident.affected_service,
-                    decision.reason,
-                )
                 return {
                     "incident_id": incident.id,
                     "status": "denied",
                     "reason": decision.reason,
                 }
+
+            # Atomically consume single-use authorization token.
+            auth_ok, auth_reason, auth_id = consume_authorization_atomically(
+                db=db,
+                raw_token=authorization_token,
+                incident_id=incident.id,
+                action=action,
+                target_service=target,
+                requested_replicas=approved_replicas,
+                evidence_fingerprint=effective_ev_fp,
+            )
+            if not auth_ok:
+                return {
+                    "incident_id": incident.id,
+                    "status": "denied",
+                    "reason": auth_reason,
+                }
+
+            # Acquire per-target lock (one action per target at a time).
+            if not acquire_target_lock(db, target, incident.id, authorization_id=auth_id):
+                return {
+                    "incident_id": incident.id,
+                    "status": "denied",
+                    "reason": f"Target '{target}' already has an active recovery in progress",
+                }
+            lock_acquired = True
+            locked_target = target
 
             incident.status = "recovering"
             history = RecoveryHistory(
@@ -316,15 +400,14 @@ class RecoveryCoordinator:
                 if verified:
                     history.outcome = "success"
                     history.verification_status = "passed"
-                    incident.status = "resolved"
-                    incident.resolved_at = history.completed_at
+                    # Leave final incident resolution to Phase 5 application-level verification.
+                    incident.status = "recovering"
+                    record_circuit_breaker_outcome(db, target, success=True)
                 else:
                     history.outcome = "failed"
                     history.verification_status = "failed"
-                    if history.attempt_number >= self.policy_config.max_retries:
-                        incident.status = "failed"
-                    else:
-                        incident.status = "open"
+                    incident.status = "open"
+                    record_circuit_breaker_outcome(db, target, success=False, reason=verify_msg)
 
                 db.commit()
                 return {
@@ -340,11 +423,9 @@ class RecoveryCoordinator:
                 history.outcome = "failed"
                 history.verification_status = "failed"
                 history.details = str(exc)[:1000]
-                if history.attempt_number >= self.policy_config.max_retries:
-                    incident.status = "failed"
-                else:
-                    incident.status = "open"
+                incident.status = "open"
                 db.commit()
+                record_circuit_breaker_outcome(db, target, success=False, reason=str(exc))
                 logger.exception("Recovery execution failed for incident #%s", incident.id)
                 return {
                     "incident_id": incident.id,
@@ -354,9 +435,17 @@ class RecoveryCoordinator:
                     "error": str(exc),
                 }
         finally:
+            if lock_acquired and locked_target:
+                try:
+                    release_target_lock(db, locked_target, incident_id=incident_id)
+                except Exception:
+                    logger.warning("Failed releasing target lock for %s", locked_target, exc_info=True)
             db.close()
 
     def run_once(self) -> list[dict]:
+        """Run one detection + Phase 5 autonomous triage/recovery cycle."""
+        from backend.recovery_intelligence.service import run_autonomous_recovery
+
         self.detect_unhealthy_services()
         db = self.session_factory()
         try:
@@ -368,7 +457,15 @@ class RecoveryCoordinator:
         finally:
             db.close()
 
-        return [self.process_incident(inc_id) for inc_id in open_ids]
+        return [
+            run_autonomous_recovery(
+                incident_id=inc_id,
+                session_factory=self.session_factory,
+                coordinator=self,
+                prometheus_url=self.prometheus_url,
+            )
+            for inc_id in open_ids
+        ]
 
 
 def run_coordinator_loop() -> None:

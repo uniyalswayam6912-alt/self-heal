@@ -90,6 +90,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_exec = sub.add_parser("execute", help="Revalidate and execute an approved recommendation via RecoveryCoordinator")
     p_exec.add_argument("--decision-id", type=int, required=True)
+    p_exec.add_argument("--auth-token", required=True, help="Single-use authorization token issued by approve")
 
     sub.add_parser("list", help="List recent recovery decision records")
 
@@ -137,13 +138,16 @@ def main(argv: list[str] | None = None) -> int:
                 print("Approval cancelled.")
                 return 1
 
-        updated = approve_decision(
+        updated, auth_token = approve_decision(
             args.decision_id,
             approved_by=args.by,
             expected_fingerprint=args.fingerprint,
             session_factory=sf,
         )
-        print(f"Approved decision #{updated.id} (fingerprint={updated.approved_fingerprint}) by {updated.approved_by}")
+        print(
+            f"Approved decision #{updated.id} (fingerprint={updated.approved_fingerprint}) "
+            f"by {updated.approved_by}\nAuthorization token (single-use): {auth_token}"
+        )
         return 0
 
     if args.cmd == "execute":
@@ -152,6 +156,7 @@ def main(argv: list[str] | None = None) -> int:
             args.decision_id,
             session_factory=sf,
             coordinator=coordinator,
+            authorization_token=args.auth_token,
         )
         print(json.dumps(result, indent=2, default=str))
         return 0

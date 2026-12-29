@@ -16,10 +16,17 @@ from backend.integration_service.models import Integration, IntegrationLog  # no
 from backend.notification_service.database import Base as NotificationBase
 from backend.notification_service.models import Notification  # noqa: F401
 from backend.observability.incidents import (  # noqa: F401
+    AnomalyFinding,
+    AutonomyPolicyRecord,
+    CircuitBreakerState,
+    EscalationAuditLog,
+    EscalationRecord,
     IncidentRecord,
     ObservabilityBase,
+    RecoveryAuthorization,
     RecoveryDecisionRecord,
     RecoveryHistory,
+    RecoveryTargetLock,
 )
 from backend.project_task_service.database import Base as ProjectBase
 from backend.project_task_service.models import Project, Task  # noqa: F401

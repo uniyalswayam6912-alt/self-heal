@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Self-Heal Operations Dashboard</title>
+  <style>
+    :root { --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #f8fafc; --muted: #94a3b8; --ok: #22c55e; --warn: #f59e0b; --err: #ef4444; --accent: #38bdf8; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+    header { display: flex; justify-content: space-between; align-items: center; padding: 14px 24px; background: var(--card); border-bottom: 1px solid var(--border); }
+    h1 { margin: 0; font-size: 1.2rem; }
+    main { max-width: 1280px; margin: 20px auto; padding: 0 16px; display: grid; gap: 18px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
+    .stat { background: #0f172a; border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+    .stat .label { color: var(--muted); font-size: 0.8rem; }
+    .stat .val { font-size: 1.4rem; font-weight: 700; margin-top: 4px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+    th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; }
+    .ok { background: rgba(34,197,94,.2); color: var(--ok); }
+    .warn { background: rgba(245,158,11,.2); color: var(--warn); }
+    .err { background: rgba(239,68,68,.2); color: var(--err); }
+    button { background: var(--accent); color: #0f172a; border: none; padding: 6px 12px; border-radius: 6px; font-weight: 600; cursor: pointer; margin-right: 4px; }
+    button.danger { background: var(--err); color: #fff; }
+    button.secondary { background: var(--border); color: var(--text); }
+    input, select { background: #0f172a; color: var(--text); border: 1px solid var(--border); padding: 6px 10px; border-radius: 6px; }
+    .empty, .error-banner { padding: 12px; border-radius: 8px; font-size: 0.9rem; }
+    .empty { color: var(--muted); background: #0f172a; }
+    .error-banner { color: #fecaca; background: rgba(239,68,68,.15); border: 1px solid var(--err); }
+    .hidden { display: none; }
+    pre { white-space: pre-wrap; font-size: 0.78rem; background: #0f172a; padding: 10px; border-radius: 6px; max-height: 220px; overflow: auto; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Self-Heal Operations Dashboard</h1>
+    <div id="user-bar" class="hidden">
+      <span id="user-info" style="color:var(--muted);margin-right:12px;"></span>
+      <button class="secondary" onclick="refreshAll()">Refresh</button>
+      <button class="danger" onclick="logout()">Sign Out</button>
+    </div>
+  </header>
+
+  <main>
+    <section id="login-card" class="card">
+      <h2>Sign In</h2>
+      <p style="color:var(--muted)">Authenticate with your Self-Heal account (JWT) to view live telemetry and manage recovery.</p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <input id="email" type="email" placeholder="Email" />
+        <input id="password" type="password" placeholder="Password" />
+        <input id="tenant" type="text" placeholder="Tenant ID (default)" value="default" />
+        <button onclick="login()">Sign In</button>
+      </div>
+      <div id="login-error" class="error-banner hidden" style="margin-top:10px;"></div>
+    </section>
+
+    <div id="app" class="hidden" style="display:grid;gap:18px;">
+      <div id="global-error" class="error-banner hidden"></div>
+
+      <section class="card">
+        <h2>Platform KPIs</h2>
+        <div id="kpi-grid" class="grid"><div class="empty">Loading KPIs...</div></div>
+      </section>
+
+      <section class="card">
+        <h2>Live Business Services &amp; Telemetry</h2>
+        <div id="services-container"><div class="empty">Loading service health...</div></div>
+      </section>
+
+      <section class="card">
+        <h2>Incidents &amp; AI/ML Anomaly Findings</h2>
+        <div id="incidents-container"><div class="empty">Loading incidents...</div></div>
+      </section>
+
+      <section class="card">
+        <h2>AI/ML Recovery Decisions &amp; Approvals</h2>
+        <div id="decisions-container"><div class="empty">Loading decisions...</div></div>
+      </section>
+
+      <section class="card">
+        <h2>Escalations</h2>
+        <div id="escalations-container"><div class="empty">Loading escalations...</div></div>
+      </section>
+
+      <section class="card">
+        <h2>Autonomy Policy (Server-Enforced Bounds)</h2>
+        <div id="policy-container" style="display:grid;gap:10px;">
+          <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;">
+            <label><input id="pol-autonomy" type="checkbox" /> Autonomy Enabled</label>
+            <label><input id="pol-kill" type="checkbox" /> Kill Switch</label>
+            <label>Cooldown (30–3600s): <input id="pol-cooldown" type="number" min="30" max="3600" value="60" style="width:80px" /></label>
+            <label>Max Retries (1–2): <input id="pol-retries" type="number" min="1" max="2" value="2" style="width:65px" /></label>
+            <label>Max Replicas (1–5): <input id="pol-replicas" type="number" min="1" max="5" value="5" style="width:65px" /></label>
+          </div>
+          <div>
+            <label>Enabled Pairs (comma-separated <code>fault:action:target</code>):<br />
+              <input id="pol-pairs" type="text" style="width:100%;max-width:650px" placeholder="worker_or_process_crash:restart_deployment:background-job-worker" />
+            </label>
+          </div>
+          <div><button onclick="savePolicy()">Save Policy</button> <span id="pol-msg" style="color:var(--muted)"></span></div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <script>
+    let TOKEN = sessionStorage.getItem("sh_token") || "";
+    let TENANT = sessionStorage.getItem("sh_tenant") || "default";
+    let AUTH_TOKENS = {};
+
+    function hdrs() {
+      return { "Authorization": "Bearer " + TOKEN, "X-Tenant-ID": TENANT, "Content-Type": "application/json" };
+    }
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, { ...opts, headers: { ...hdrs(), ...(opts.headers || {}) } });
+      if (res.status === 401) { logout(); throw new Error("Session expired"); }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || "Request failed (" + res.status + ")");
+      return data;
+    }
+
+    async function login() {
+      const err = document.getElementById("login-error");
+      err.classList.add("hidden");
+      try {
+        const email = document.getElementById("email").value;
+        const password = document.getElementById("password").value;
+        TENANT = document.getElementById("tenant").value.trim() || "default";
+        const res = await fetch("/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email, password })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Login failed");
+        TOKEN = data.access_token;
+        sessionStorage.setItem("sh_token", TOKEN);
+        sessionStorage.setItem("sh_tenant", TENANT);
+        initApp();
+      } catch (e) {
+        err.textContent = e.message;
+        err.classList.remove("hidden");
+      }
+    }
+
+    function logout() {
+      TOKEN = "";
+      sessionStorage.removeItem("sh_token");
+      document.getElementById("app").classList.add("hidden");
+      document.getElementById("user-bar").classList.add("hidden");
+      document.getElementById("login-card").classList.remove("hidden");
+    }
+
+    function badge(val) {
+      const v = String(val || "unknown").toLowerCase();
+      if (["ready", "healthy", "resolved", "passed", "success", "approved"].includes(v)) return `<span class="badge ok">${v}</span>`;
+      if (["open", "recovering", "acknowledged", "pending", "inconclusive"].includes(v)) return `<span class="badge warn">${v}</span>`;
+      return `<span class="badge err">${v}</span>`;
+    }
+
+    async function refreshAll() {
+      const gErr = document.getElementById("global-error");
+      gErr.classList.add("hidden");
+      try {
+        const [ov, inc, dec, esc, pol] = await Promise.all([
+          api("/dashboard/api/overview"),
+          api("/dashboard/api/incidents"),
+          api("/dashboard/api/decisions"),
+          api("/dashboard/api/escalations"),
+          api("/dashboard/api/policies"),
+        ]);
+        renderOverview(ov);
+        renderIncidents(inc.incidents || []);
+        renderDecisions(dec.decisions || []);
+        renderEscalations(esc.escalations || []);
+        renderPolicy(pol);
+      } catch (e) {
+        gErr.textContent = e.message;
+        gErr.classList.remove("hidden");
+      }
+    }
+
+    function renderOverview(ov) {
+      const s = ov.stats || {};
+      const kpis = [
+        ["Active Incidents", s.active_incidents ?? 0],
+        ["Resolved Incidents", s.resolved_incidents ?? 0],
+        ["Failed Incidents", s.failed_incidents ?? 0],
+        ["Open Escalations", s.open_escalations ?? 0],
+        ["Recovery Success Rate", s.recovery_success_rate != null ? (s.recovery_success_rate * 100).toFixed(1) + "%" : "N/A"],
+        ["Median Detection (ms)", s.median_detection_ms != null ? s.median_detection_ms : "N/A"],
+        ["Avg Recovery (s)", s.avg_recovery_seconds != null ? s.avg_recovery_seconds : "N/A"],
+      ];
+      document.getElementById("kpi-grid").innerHTML = kpis.map(([l, v]) => `<div class="stat"><div class="label">${l}</div><div class="val">${v}</div></div>`).join("");
+
+      const rows = (ov.services || []).map(svc => {
+        const m = svc.metrics || {};
+        return `<tr>
+          <td><strong>${svc.service}</strong></td>
+          <td>${badge(svc.status)}</td>
+          <td>${m.cpu_percent != null ? m.cpu_percent.toFixed(1) + "%" : "-"}</td>
+          <td>${m.memory_rss_mb != null ? m.memory_rss_mb.toFixed(1) + " MiB" : "-"}</td>
+          <td>${m.p95_latency_seconds != null ? (m.p95_latency_seconds * 1000).toFixed(1) + " ms" : "-"}</td>
+          <td>${m.http_error_rate != null ? (m.http_error_rate * 100).toFixed(2) + "%" : "-"}</td>
+          <td>${m.kafka_consumer_lag != null ? m.kafka_consumer_lag : "-"}</td>
+        </tr>`;
+      }).join("");
+      document.getElementById("services-container").innerHTML = `<table><thead><tr><th>Service</th><th>Status</th><th>CPU</th><th>Memory</th><th>p95 Latency</th><th>Error Rate</th><th>Kafka Lag</th></tr></thead><tbody>${rows}</tbody></table>`;
+    }
+
+    function renderIncidents(list) {
+      if (!list.length) { document.getElementById("incidents-container").innerHTML = '<div class="empty">No incidents recorded.</div>'; return; }
+      const rows = list.map(i => `<tr>
+        <td>#${i.id}</td><td>${i.affected_service}</td><td>${i.failure_type}</td><td>${badge(i.severity)}</td><td>${badge(i.status)}</td>
+        <td>${(i.anomalies || []).map(a => `${a.detector}:${a.type} (${a.score})`).join("<br/>") || "-"}</td>
+        <td>${(i.recovery_history || []).map(h => `#${h.attempt} ${h.action} -> ${h.outcome}`).join("<br/>") || "-"}</td>
+      </tr>`).join("");
+      document.getElementById("incidents-container").innerHTML = `<table><thead><tr><th>ID</th><th>Service</th><th>Type</th><th>Severity</th><th>Status</th><th>AI/ML Anomalies</th><th>Recovery History</th></tr></thead><tbody>${rows}</tbody></table>`;
+    }
+
+    function renderDecisions(list) {
+      if (!list.length) { document.getElementById("decisions-container").innerHTML = '<div class="empty">No recovery decisions yet.</div>'; return; }
+      const rows = list.map(d => {
+        let actions = "-";
+        if (d.execution_status === "not_executed" && d.safety_approved && d.approval_status === "pending") {
+          actions = `<button onclick="approveDec(${d.id}, '${d.recommendation_fingerprint}')">Approve</button><button class="danger" onclick="rejectDec(${d.id})">Reject</button>`;
+        } else if (d.execution_status === "not_executed" && d.approval_status === "approved" && AUTH_TOKENS[d.id]) {
+          actions = `<button onclick="execDec(${d.id}, '${d.recommendation_fingerprint}')">Execute</button>`;
+        }
+        return `<tr>
+          <td>#${d.id} (Inc #${d.incident_id})</td>
+          <td>${d.target_service}</td>
+          <td>${d.diagnosed_root_cause}<br/><small style="color:var(--muted)">${d.recommender_source}${d.model_name ? " / " + d.model_name : ""}</small></td>
+          <td><code>${d.recommended_action}</code></td>
+          <td>${badge(d.safety_approved ? "approved" : "rejected")}<br/><small>${(d.safety_reasons || []).join("; ")}</small></td>
+          <td>${badge(d.approval_status)} / ${badge(d.execution_status)} / ${badge(d.app_verification_status || "n/a")}</td>
+          <td>${actions}</td>
+        </tr>`;
+      }).join("");
+      document.getElementById("decisions-container").innerHTML = `<table><thead><tr><th>ID</th><th>Target</th><th>Diagnosis</th><th>Action</th><th>Safety</th><th>Approval / Exec / App Verify</th><th>Controls</th></tr></thead><tbody>${rows}</tbody></table>`;
+    }
+
+    function renderEscalations(list) {
+      if (!list.length) { document.getElementById("escalations-container").innerHTML = '<div class="empty">No escalations.</div>'; return; }
+      const rows = list.map(e => `<tr>
+        <td>#${e.id} (Inc #${e.incident_id})</td><td>${e.team}</td><td>${e.target_service}</td><td>${badge(e.severity)}</td><td>${badge(e.status)}</td>
+        <td>${e.assigned_to || "-"}</td><td>${badge(e.notification_status)}</td>
+        <td>
+          ${e.status === "open" ? `<button onclick="ackEsc(${e.id})">Acknowledge</button>` : ""}
+          ${e.status !== "resolved" ? `<button class="secondary" onclick="assignEsc(${e.id})">Assign</button><button onclick="resolveEsc(${e.id})">Resolve</button>` : "-"}
+        </td>
+      </tr>`).join("");
+      document.getElementById("escalations-container").innerHTML = `<table><thead><tr><th>ID</th><th>Team</th><th>Service</th><th>Severity</th><th>Status</th><th>Assigned</th><th>Notify</th><th>Actions</th></tr></thead><tbody>${rows}</tbody></table>`;
+    }
+
+    function renderPolicy(p) {
+      document.getElementById("pol-autonomy").checked = !!p.autonomy_enabled;
+      document.getElementById("pol-kill").checked = !!p.kill_switch;
+      document.getElementById("pol-cooldown").value = p.cooldown_seconds ?? 60;
+      document.getElementById("pol-retries").value = p.max_retries ?? 2;
+      document.getElementById("pol-replicas").value = p.max_replicas ?? 5;
+      document.getElementById("pol-pairs").value = (p.enabled_pairs || []).join(", ");
+    }
+
+    async function approveDec(id, fp) {
+      const res = await api(`/dashboard/api/decisions/${id}/approve`, { method: "POST", body: JSON.stringify({ fingerprint: fp }) });
+      AUTH_TOKENS[id] = res.authorization_token;
+      await refreshAll();
+    }
+    async function rejectDec(id) { await api(`/dashboard/api/decisions/${id}/reject`, { method: "POST" }); await refreshAll(); }
+    async function execDec(id, fp) {
+      await api(`/dashboard/api/decisions/${id}/execute`, { method: "POST", body: JSON.stringify({ fingerprint: fp, authorization_token: AUTH_TOKENS[id] }) });
+      delete AUTH_TOKENS[id];
+      await refreshAll();
+    }
+    async function ackEsc(id) { await api(`/dashboard/api/escalations/${id}/acknowledge`, { method: "POST" }); await refreshAll(); }
+    async function assignEsc(id) {
+      const assignee = prompt("Assign to engineer:");
+      if (!assignee) return;
+      await api(`/dashboard/api/escalations/${id}/assign`, { method: "POST", body: JSON.stringify({ assignee }) });
+      await refreshAll();
+    }
+    async function resolveEsc(id) { await api(`/dashboard/api/escalations/${id}/resolve`, { method: "POST" }); await refreshAll(); }
+
+    async function savePolicy() {
+      const msg = document.getElementById("pol-msg");
+      try {
+        const pairs = document.getElementById("pol-pairs").value.split(",").map(s => s.trim()).filter(Boolean);
+        await api("/dashboard/api/policies", {
+          method: "PUT",
+          body: JSON.stringify({
+            autonomy_enabled: document.getElementById("pol-autonomy").checked,
+            kill_switch: document.getElementById("pol-kill").checked,
+            cooldown_seconds: Number(document.getElementById("pol-cooldown").value),
+            max_retries: Number(document.getElementById("pol-retries").value),
+            max_replicas: Number(document.getElementById("pol-replicas").value),
+            enabled_pairs: pairs
+          })
+        });
+        msg.textContent = "Saved.";
+        await refreshAll();
+      } catch (e) {
+        msg.textContent = "Error: " + e.message;
+      }
+    }
+
+    function initApp() {
+      document.getElementById("login-card").classList.add("hidden");
+      document.getElementById("user-bar").classList.remove("hidden");
+      document.getElementById("user-info").textContent = "Tenant: " + TENANT;
+      document.getElementById("app").classList.remove("hidden");
+      refreshAll();
+    }
+
+    if (TOKEN) initApp();
+  </script>
+</body>
+</html>

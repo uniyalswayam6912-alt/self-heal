@@ -279,9 +279,14 @@ def recommend_with_rules(
         or "heartbeat" in logs_blob
         or (evidence.affected_service == "background-job-worker" and job_fail >= 0.05)
     ):
+        worker_pod_restart = (
+            evidence.affected_service == "background-job-worker"
+            and replicas >= 2
+            and ready_replicas >= 1
+        )
         return RecoveryRecommendation(
             diagnosed_root_cause="worker_or_process_crash",
-            recommended_action="restart_deployment",
+            recommended_action="restart_pod" if worker_pod_restart else "restart_deployment",
             target_service=evidence.affected_service,
             requested_replicas=None,
             confidence=0.75,
@@ -384,10 +389,16 @@ class LLMRecommender:
 
         if not self.is_configured:
             if allow_rule_fallback:
-                return recommend_with_rules(evidence, source="rule_fallback")
+                rule_rec = recommend_with_rules(evidence, source="rule_based")
+                if (
+                    rule_rec.target_service == "background-job-worker"
+                    and rule_rec.recommended_action == "restart_pod"
+                    and rule_rec.diagnosed_root_cause == "worker_or_process_crash"
+                ):
+                    return rule_rec
             return _unknown_recommendation(
                 evidence,
-                "LLM_API_KEY is not configured.",
+                "LLM_API_KEY is not configured; escalating.",
                 source="llm",
                 model=self.model,
             )
@@ -396,7 +407,7 @@ class LLMRecommender:
             raw_content = self._call_llm(evidence)
             return parse_llm_response(raw_content, evidence, model_name=self.model)
         except ValueError as exc:
-            # Malformed or unsupported LLM output is rejected safely as unknown.
+            # Malformed or unsupported LLM output is rejected safely as unknown -> escalate.
             logger.warning("Rejected invalid LLM recommendation: %s", exc)
             return _unknown_recommendation(
                 evidence,
@@ -405,9 +416,15 @@ class LLMRecommender:
                 model=self.model,
             )
         except Exception as exc:
-            logger.warning("LLM request failed (%s)", type(exc).__name__)
+            logger.warning("LLM request failed (%s); escalating", type(exc).__name__)
             if allow_rule_fallback:
-                return recommend_with_rules(evidence, source="rule_fallback")
+                rule_rec = recommend_with_rules(evidence, source="rule_based")
+                if (
+                    rule_rec.target_service == "background-job-worker"
+                    and rule_rec.recommended_action == "restart_pod"
+                    and rule_rec.diagnosed_root_cause == "worker_or_process_crash"
+                ):
+                    return rule_rec
             return _unknown_recommendation(
                 evidence,
                 f"LLM unavailable: {type(exc).__name__}",

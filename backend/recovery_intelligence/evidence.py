@@ -79,6 +79,7 @@ class OperationalEvidence:
     recent_logs: list[str] = field(default_factory=list)
     recent_recovery_history: list[dict[str, Any]] = field(default_factory=list)
     verified_outcomes: list[dict[str, Any]] = field(default_factory=list)
+    ml_findings: dict[str, Any] = field(default_factory=dict)
     collected_at: str = ""
 
     def to_sanitized_dict(self) -> dict[str, Any]:

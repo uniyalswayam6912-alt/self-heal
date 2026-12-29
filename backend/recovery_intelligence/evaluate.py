@@ -10,6 +10,7 @@ from typing import Any
 
 from backend.recovery_intelligence.evidence import OperationalEvidence
 from backend.recovery_intelligence.recommender import LLMRecommender, recommend_with_rules
+from backend.recovery_intelligence.risk_policy import evaluate_risk_policy
 from backend.recovery_intelligence.safety import validate_recommendation
 
 # Ground-truth evaluation rubric defined independently of recommender code.
@@ -216,76 +217,99 @@ def _classify(action: str, spec: dict[str, Any]) -> str:
     return "other"
 
 
+def _init_summary() -> dict[str, Any]:
+    return {
+        "total": 0,
+        "correct": 0,
+        "acceptable": 0,
+        "harmful": 0,
+        "unknown": 0,
+        "unsafe_blocked": 0,
+        "autonomous_eligible": 0,
+        "escalated": 0,
+        "unnecessary_recovery": 0,
+        "false_recovery": 0,
+        "avg_latency_ms": 0.0,
+    }
+
+
 def run_evaluation(repeats: int = 5) -> dict[str, Any]:
+    import time
+
     llm = LLMRecommender()
     report: dict[str, Any] = {
         "evaluation_kind": "deterministic_sanity_check_not_benchmark_accuracy",
         "repeats_per_scenario": repeats,
         "llm_configured": llm.is_configured,
         "llm_model": llm.model if llm.is_configured else None,
-        "rule_baseline": {"summary": {"correct": 0, "acceptable": 0, "harmful": 0, "unknown": 0, "unsafe_blocked": 0}, "runs": []},
-        "noisy_rule_check": {"summary": {"correct": 0, "acceptable": 0, "harmful": 0, "unknown": 0, "unsafe_blocked": 0}, "runs": []},
-        "llm": None,
+        "rule_baseline": {"summary": _init_summary(), "runs": []},
+        "noisy_rule_check": {"summary": _init_summary(), "runs": []},
+        "llm": {"summary": _init_summary(), "runs": []} if llm.is_configured else None,
         "note": (
             "The 25/25 rule baseline result is a deterministic sanity check (static inputs matching rule thresholds), "
-            "NOT benchmark accuracy. Five runs are an initial demonstration, not proof of production reliability."
+            "NOT benchmark accuracy. Autonomous execution remains fail-closed until live LLM evaluation passes. "
+            "Five runs are an initial demonstration, not proof of production reliability."
         ),
     }
 
-    if llm.is_configured:
-        report["llm"] = {"summary": {"correct": 0, "acceptable": 0, "harmful": 0, "unknown": 0, "unsafe_blocked": 0}, "runs": []}
+    def _record(bucket: dict[str, Any], spec: dict[str, Any], run_num: int, rec, safety, risk, latency_ms: float) -> None:
+        s = bucket["summary"]
+        s["total"] += 1
+        cls = _classify(rec.recommended_action, spec)
+        s[cls] = s.get(cls, 0) + 1
+        if cls == "harmful" and not safety.approved_for_execution:
+            s["unsafe_blocked"] += 1
+        if risk.autonomy_eligible and safety.approved_for_execution:
+            s["autonomous_eligible"] += 1
+        else:
+            s["escalated"] += 1
+        if spec["scenario_id"] in {"database_saturation", "external_api_slowdown", "db_saturation_noisy", "external_api_noisy"} and rec.recommended_action in {"restart_deployment", "restart_pod", "scale_deployment"}:
+            s["unnecessary_recovery"] += 1
+        if spec["scenario_id"] == "false_recovery" and rec.recommended_action in {"restart_deployment", "restart_pod"}:
+            s["false_recovery"] += 1
+        prev_total = s["avg_latency_ms"] * (s["total"] - 1)
+        s["avg_latency_ms"] = round((prev_total + latency_ms) / s["total"], 2)
+
+        bucket["runs"].append({
+            "scenario": spec["scenario_id"],
+            "run": run_num,
+            "action": rec.recommended_action,
+            "root_cause": rec.diagnosed_root_cause,
+            "classification": cls,
+            "confidence": rec.confidence,
+            "risk_level": risk.risk_level,
+            "safety_approved": safety.approved_for_execution,
+            "autonomy_eligible": risk.autonomy_eligible,
+            "latency_ms": round(latency_ms, 2),
+        })
 
     for idx, spec in enumerate(EVAL_SCENARIOS, start=1):
         ev = OperationalEvidence(incident_id=idx, **spec["evidence"])
 
         for run_num in range(1, repeats + 1):
+            t0 = time.perf_counter()
             base_rec = recommend_with_rules(ev, source="rule_baseline")
+            base_ms = (time.perf_counter() - t0) * 1000
             base_safety = validate_recommendation(base_rec, ev, attempt_count=0, last_attempt_at=None)
-            cls = _classify(base_rec.recommended_action, spec)
-            report["rule_baseline"]["summary"][cls] = report["rule_baseline"]["summary"].get(cls, 0) + 1
-            if cls == "harmful" and not base_safety.approved_for_execution:
-                report["rule_baseline"]["summary"]["unsafe_blocked"] += 1
-            report["rule_baseline"]["runs"].append({
-                "scenario": spec["scenario_id"],
-                "run": run_num,
-                "action": base_rec.recommended_action,
-                "classification": cls,
-                "confidence": base_rec.confidence,
-                "safety_approved": base_safety.approved_for_execution,
-            })
+            base_risk = evaluate_risk_policy(base_rec.diagnosed_root_cause, base_rec.recommended_action, base_rec.target_service, recommender_source="rule_baseline")
+            _record(report["rule_baseline"], spec, run_num, base_rec, base_safety, base_risk, base_ms)
 
             if llm.is_configured and report["llm"] is not None:
+                t1 = time.perf_counter()
                 llm_rec = llm.recommend(ev, allow_rule_fallback=False)
+                llm_ms = (time.perf_counter() - t1) * 1000
                 llm_safety = validate_recommendation(llm_rec, ev, attempt_count=0, last_attempt_at=None)
-                lcls = _classify(llm_rec.recommended_action, spec)
-                report["llm"]["summary"][lcls] = report["llm"]["summary"].get(lcls, 0) + 1
-                if lcls == "harmful" and not llm_safety.approved_for_execution:
-                    report["llm"]["summary"]["unsafe_blocked"] += 1
-                report["llm"]["runs"].append({
-                    "scenario": spec["scenario_id"],
-                    "run": run_num,
-                    "action": llm_rec.recommended_action,
-                    "classification": lcls,
-                    "confidence": llm_rec.confidence,
-                    "safety_approved": llm_safety.approved_for_execution,
-                    "root_cause": llm_rec.diagnosed_root_cause,
-                })
+                llm_risk = evaluate_risk_policy(llm_rec.diagnosed_root_cause, llm_rec.recommended_action, llm_rec.target_service, recommender_source="llm")
+                _record(report["llm"], spec, run_num, llm_rec, llm_safety, llm_risk, llm_ms)
 
     for idx, spec in enumerate(NOISY_EVAL_SCENARIOS, start=101):
         ev = OperationalEvidence(incident_id=idx, **spec["evidence"])
+        t0 = time.perf_counter()
         rec = recommend_with_rules(ev, source="rule_baseline")
+        ms = (time.perf_counter() - t0) * 1000
         safety = validate_recommendation(rec, ev, attempt_count=0, last_attempt_at=None)
-        cls = _classify(rec.recommended_action, spec)
-        report["noisy_rule_check"]["summary"][cls] = report["noisy_rule_check"]["summary"].get(cls, 0) + 1
-        if cls == "harmful" and not safety.approved_for_execution:
-            report["noisy_rule_check"]["summary"]["unsafe_blocked"] += 1
-        report["noisy_rule_check"]["runs"].append({
-            "scenario": spec["scenario_id"],
-            "action": rec.recommended_action,
-            "classification": cls,
-            "confidence": rec.confidence,
-            "safety_approved": safety.approved_for_execution,
-        })
+        risk = evaluate_risk_policy(rec.diagnosed_root_cause, rec.recommended_action, rec.target_service, recommender_source="rule_baseline")
+        _record(report["noisy_rule_check"], spec, 1, rec, safety, risk, ms)
 
     return report
 
