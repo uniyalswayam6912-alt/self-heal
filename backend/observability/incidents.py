@@ -325,3 +325,27 @@ class AutonomyPolicyRecord(ObservabilityBase):
         onupdate=func.now(),
         nullable=False,
     )
+
+
+class SystemStoryEvent(ObservabilityBase):
+    """Append-only, tenant-scoped event log for Live System Story."""
+
+    __tablename__ = "system_story_events"
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+    tenant_id: Mapped[str] = mapped_column(String(100), nullable=False, default="default", index=True)
+    incident_id: Mapped[int | None] = mapped_column(
+        ForeignKey("incident_records.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    node: Mapped[str] = mapped_column(String(100), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(30), nullable=False, default="info")
+    source: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    detail: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )

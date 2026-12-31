@@ -207,6 +207,50 @@ def metrics():
     return build_metrics_response("integration-service")
 
 
+@app.get("/simulation/probe")
+def simulation_probe():
+    """Lightweight probe endpoint used by Recovery Lab to emit real HTTP 429/500/504
+    and external_api_failures_total metrics when an integration-service simulation is active."""
+    from backend.failure_simulator.simulator import get_active_simulation
+
+    sim = get_active_simulation("integration-service")
+    if sim is not None:
+        ftype = sim.get("failure_type")
+        if ftype == "http_429":
+            EXTERNAL_API_FAILURES_TOTAL.labels(
+                service="integration-service",
+                platform="external_api",
+                reason="http_429",
+            ).inc()
+            retry_after = str(sim.get("params", {}).get("retry_after", 0))
+            return JSONResponse(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                headers={"Retry-After": retry_after},
+                content={"detail": "Simulated external API rate limit (429)"},
+            )
+        if ftype == "http_500":
+            EXTERNAL_API_FAILURES_TOTAL.labels(
+                service="integration-service",
+                platform="external_api",
+                reason="http_500",
+            ).inc()
+            return JSONResponse(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                content={"detail": "Simulated external API server error (500)"},
+            )
+        if ftype == "timeout":
+            EXTERNAL_API_FAILURES_TOTAL.labels(
+                service="integration-service",
+                platform="external_api",
+                reason="timeout",
+            ).inc()
+            return JSONResponse(
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                content={"detail": "Simulated external API timeout"},
+            )
+    return {"service": "integration-service", "status": "ok"}
+
+
 @app.post(
     "/integrations",
     response_model=IntegrationResponse,

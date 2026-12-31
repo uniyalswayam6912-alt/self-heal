@@ -228,3 +228,25 @@ def test_simulation_auto_expires_and_resolves_incident_in_redis(monkeypatch):
         assert len(inc.recovery_histories) == 0
     finally:
         db.close()
+
+
+def test_postgres_simulation_blocks_auth_health_and_secret_template_clean():
+    from pathlib import Path
+    import yaml
+    from fastapi.testclient import TestClient
+    from backend.auth_service import main as auth_main
+
+    client = TestClient(auth_main.app)
+    start_simulation("postgres", "connection_failure", duration_seconds=15)
+    try:
+        r503 = client.get("/health")
+        assert r503.status_code == 503
+        assert "Database connection unavailable" in r503.text
+    finally:
+        stop_simulation("postgres")
+
+    # Secret template must not override APP_ENV or FAILURE_SIMULATION_ENABLED from ConfigMap
+    secret_doc = yaml.safe_load(Path("k8s/secret.example.yaml").read_text(encoding="utf-8"))
+    sdata = secret_doc.get("stringData") or {}
+    assert "FAILURE_SIMULATION_ENABLED" not in sdata
+    assert "APP_ENV" not in sdata

@@ -231,6 +231,42 @@
     .kv small { display: block; color: var(--muted); font-size: 0.7rem; text-transform: uppercase; margin-bottom: 3px; }
     .toggle-row { display: flex; justify-content: space-between; align-items: center; gap: 14px; padding: 12px 14px; background: rgba(3,8,20,0.62); border: 1px solid var(--border); border-radius: 10px; }
 
+    /* ---------- Live System Story ---------- */
+    @keyframes flowDash { to { stroke-dashoffset: -28; } }
+    @keyframes pulseRing { 0% { opacity: 0.75; transform: scale(1); } 50% { opacity: 0.25; transform: scale(1.06); } 100% { opacity: 0.75; transform: scale(1); } }
+    .story-stages { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; margin-bottom: 14px; }
+    .story-stage { background: rgba(3,8,20,0.65); border: 1px solid var(--border); border-radius: 10px; padding: 8px 6px; text-align: center; font-size: 0.72rem; color: var(--muted); transition: all .2s ease; }
+    .story-stage strong { display: block; font-size: 0.75rem; color: #cbd5e1; margin-top: 2px; }
+    .story-stage.active { border-color: var(--cyan); background: rgba(6,182,212,0.14); color: #67e8f9; box-shadow: 0 0 18px rgba(6,182,212,0.18); }
+    .story-stage.done { border-color: rgba(34,197,94,0.45); background: rgba(34,197,94,0.09); color: #4ade80; }
+    .story-stage.warn { border-color: rgba(245,158,11,0.5); background: rgba(245,158,11,0.12); color: #fbbf24; }
+    .story-stage.err { border-color: rgba(239,68,68,0.5); background: rgba(239,68,68,0.12); color: #f87171; }
+    .story-map-wrap { background: radial-gradient(circle at 50% 45%, rgba(6,182,212,0.09), rgba(3,8,20,0.92) 70%); border: 1px solid var(--border); border-radius: 14px; padding: 12px; overflow-x: auto; }
+    .edge-flow { stroke-dasharray: 6 6; animation: flowDash 1.4s linear infinite; }
+    .edge-impact { stroke-dasharray: 7 5; animation: flowDash 0.7s linear infinite; }
+    .edge-at-risk { stroke-dasharray: 5 5; opacity: 0.95; }
+    .edge-dim, .node-dim { opacity: 0.18; transition: opacity .15s ease; }
+    .node-pulse { transform-box: fill-box; transform-origin: center; animation: pulseRing 1.8s ease-in-out infinite; }
+    .node-focus:focus { outline: none; }
+    .node-focus:focus rect.node-box { stroke-width: 3; stroke: #38bdf8; }
+    .story-toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+    .story-legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 0.72rem; color: var(--muted); margin-top: 8px; }
+    .story-layout { display: grid; grid-template-columns: 1fr 290px; gap: 14px; align-items: start; }
+    .story-inspector { background: rgba(3,8,20,0.78); border: 1px solid var(--border); border-radius: 12px; padding: 14px; font-size: 0.8rem; }
+    .story-inspector h3 { margin: 0 0 8px; font-size: 0.84rem; color: #f1f5f9; }
+    .story-stale { color: #fbbf24; font-weight: 600; }
+    .story-replay-bar { background: rgba(245,158,11,0.14); border: 1px solid rgba(245,158,11,0.45); color: #fde68a; border-radius: 9px; padding: 7px 12px; font-size: 0.8rem; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; }
+    @media (max-width: 1040px) { .story-layout { grid-template-columns: 1fr; } }
+    @media (prefers-reduced-motion: reduce) {
+      .edge-flow, .edge-impact, .node-pulse { animation: none !important; }
+    }
+    .story-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; margin-top: 14px; }
+    .story-panel { background: rgba(3,8,20,0.68); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
+    .story-panel h3 { margin: 0 0 8px; font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+    .story-feed { display: grid; gap: 7px; max-height: 220px; overflow: auto; }
+    .story-evt { display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: 0.8rem; background: rgba(7,18,38,0.65); border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; }
+    @media (max-width: 960px) { .story-stages { grid-template-columns: repeat(2, 1fr); } }
+
     @media (max-width: 960px) {
       .landing-wrap { grid-template-columns: 1fr; gap: 28px; padding: 28px 18px; }
       .feat-grid { grid-template-columns: repeat(2, 1fr); }
@@ -316,6 +352,10 @@
         <div><strong>Self-Heal</strong><small>Control Center</small></div>
       </div>
       <nav id="nav">
+        <button class="nav-btn" data-tab="story" onclick="switchTab('story')" style="border-color:rgba(20,184,166,0.35);background:linear-gradient(135deg,rgba(14,165,233,0.12),rgba(16,185,129,0.08));color:#67e8f9;font-weight:600;margin-bottom:8px;">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+          Live System Story
+        </button>
         <button class="nav-btn active" data-tab="overview" onclick="switchTab('overview')">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
           Overview
@@ -351,6 +391,7 @@
       <header class="topbar">
         <h1 id="page-title">Overview</h1>
         <div class="topbar-actions">
+          <button class="small" onclick="switchTab('story')">▶ Live System Story</button>
           <span id="last-updated" style="color:var(--muted);font-size:0.78rem;"></span>
           <button class="secondary small" onclick="refreshAll()">↻ Refresh</button>
         </div>
@@ -358,6 +399,79 @@
 
       <main>
         <div id="global-error" class="error-banner hidden"></div>
+
+        <!-- 0. LIVE SYSTEM STORY -->
+        <section id="tab-story" class="tab-view hidden">
+          <div class="card">
+            <div class="card-head">
+              <h2>Live System Story — Interactive Failure &amp; Recovery</h2>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                <select id="story-incident-select" onchange="selectStoryIncident(this.value)" title="Select incident">
+                  <option value="">Latest incident</option>
+                </select>
+                <select id="story-scenario">
+                  <option value="worker_crash">Worker Crash (background-job-worker)</option>
+                  <option value="api_gateway_http_500">API Gateway HTTP 500</option>
+                  <option value="api_gateway_latency">API Gateway High Latency</option>
+                  <option value="kafka_lag">Kafka Consumer Interruption / Lag</option>
+                  <option value="postgres_failure">PostgreSQL Connection Failure</option>
+                  <option value="integration_rate_limit">Integration Service 429</option>
+                </select>
+                <input id="story-duration" type="number" min="5" max="120" value="25" style="width:68px" title="Duration (seconds)" />
+                <button id="story-trigger-btn" onclick="triggerStory()">▶ Trigger Story</button>
+                <button class="secondary small" id="story-poll-btn" onclick="toggleStoryPolling()">Live: ON</button>
+                <button class="secondary small" id="story-replay-btn" onclick="startStoryReplay()">↻ Replay</button>
+                <button class="secondary small" onclick="resetStory()">↺ Reset Baseline</button>
+              </div>
+            </div>
+            <div id="story-error" class="error-banner hidden" style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+              <span id="story-error-text"></span>
+              <button class="secondary small" onclick="retryStory()">Retry</button>
+            </div>
+            <div id="story-replay-banner" class="story-replay-bar hidden">
+              <span><strong>REPLAY MODE</strong> — stepping through recorded events (not live telemetry)</span>
+              <button class="secondary small" onclick="stopStoryReplay()">Exit Replay</button>
+            </div>
+            <div class="story-toolbar">
+              <span style="font-size:0.74rem;color:var(--muted);">Protocol filter:</span>
+              <button class="secondary small active" data-proto="all" onclick="setStoryProto('all')">All</button>
+              <button class="secondary small" data-proto="http" onclick="setStoryProto('http')">HTTP</button>
+              <button class="secondary small" data-proto="sql" onclick="setStoryProto('sql')">SQL</button>
+              <button class="secondary small" data-proto="redis" onclick="setStoryProto('redis')">Redis</button>
+              <button class="secondary small" data-proto="kafka" onclick="setStoryProto('kafka')">Kafka</button>
+              <span style="margin-left:auto;display:flex;gap:4px;align-items:center;">
+                <button class="secondary small" onclick="zoomStory(-0.15)" aria-label="Zoom out">−</button>
+                <button class="secondary small" onclick="zoomStory(0.15)" aria-label="Zoom in">+</button>
+                <button class="secondary small" onclick="resetStoryView()">Reset View</button>
+              </span>
+            </div>
+            <div id="story-stages" class="story-stages"></div>
+            <div class="story-layout">
+              <div>
+                <div id="story-map" class="story-map-wrap"><div class="empty">Loading live architecture map...</div></div>
+                <div class="story-legend">
+                  <span>● Green: verified healthy</span>
+                  <span style="color:#06b6d4;">● Cyan: recovering</span>
+                  <span style="color:#fbbf24;">● Amber: degraded / escalated / at-risk</span>
+                  <span style="color:#f87171;">● Red: failed / observed impact</span>
+                  <span>Animated dash = measured traffic &gt; 0 · Dashed = at risk</span>
+                </div>
+              </div>
+              <div id="story-inspector" class="story-inspector">
+                <h3>Node Inspector</h3>
+                <div style="color:var(--muted);">Click (or Tab + Enter) any node on the map to inspect status, real metrics, active incident, decision, and events.</div>
+              </div>
+            </div>
+            <div id="story-panels" class="story-grid"></div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h2>Append-Only Live Event Queue</h2>
+              <span id="story-polled-at" style="font-size:0.76rem;color:var(--muted);"></span>
+            </div>
+            <div id="story-timeline" class="story-feed"><div class="empty">No story events yet. Trigger a scenario or observe the live system baseline.</div></div>
+          </div>
+        </section>
 
         <!-- 1. OVERVIEW -->
         <section id="tab-overview" class="tab-view">
@@ -468,20 +582,23 @@
                   <div><strong style="color:#fca5a5;">Emergency Kill Switch</strong><div style="font-size:0.78rem;color:var(--muted);">Immediately halts all autonomous and manual executions.</div></div>
                   <input id="pol-kill" type="checkbox" />
                 </div>
+                <div id="pol-saved-summary" class="kv-grid"></div>
                 <div class="kv-grid">
-                  <label class="kv"><small>Cooldown (30–3600s)</small><input id="pol-cooldown" type="number" min="30" max="3600" style="width:100%;" /></label>
-                  <label class="kv"><small>Max Retries (1–2)</small><input id="pol-retries" type="number" min="1" max="2" style="width:100%;" /></label>
-                  <label class="kv"><small>Max Replicas (1–5)</small><input id="pol-replicas" type="number" min="1" max="5" style="width:100%;" /></label>
+                  <label class="kv"><small>Cooldown (configurable: 30–3600s)</small><input id="pol-cooldown" type="number" min="30" max="3600" style="width:100%;" /></label>
+                  <label class="kv"><small>Max Retries (configurable: 1–2)</small><input id="pol-retries" type="number" min="1" max="2" style="width:100%;" /></label>
+                  <label class="kv"><small>Max Replicas (configurable: 1–5)</small><input id="pol-replicas" type="number" min="1" max="5" style="width:100%;" /></label>
                 </div>
-                <label class="kv"><small>Allowed Autonomous Actions (comma-separated fault:action:target)</small>
+                <label class="kv"><small>Enabled Autonomous Pairs (comma-separated fault:action:target)</small>
                   <input id="pol-pairs" type="text" style="width:100%;margin-top:4px;" placeholder="worker_or_process_crash:restart_pod:background-job-worker" />
                 </label>
-                <div><button onclick="savePolicy()">Save Policy</button> <span id="pol-msg" style="font-size:0.82rem;color:var(--muted);margin-left:8px;"></span></div>
+                <div><button onclick="savePolicy()">Save Policy</button> <span id="pol-msg" style="font-size:0.82rem;margin-left:8px;"></span></div>
               </div>
             </div>
             <div class="card">
-              <div class="card-head"><h2>Server-Enforced Policy Reference</h2></div>
-              <div id="pol-ref" class="kv-grid"><div class="empty">Loading server rules...</div></div>
+              <div class="card-head"><h2>Server-Enforced Limits &amp; Allowed Pairs</h2></div>
+              <div id="pol-ref" class="kv-grid" style="margin-bottom:14px;"><div class="empty">Loading server rules...</div></div>
+              <h2 style="margin-bottom:8px;">Allowed Autonomous Fault / Action / Target Table</h2>
+              <div id="pol-allowed-table"><div class="empty">Loading policy table...</div></div>
             </div>
           </div>
         </section>
@@ -500,6 +617,7 @@
     };
     const CHART_COLORS = ["#06b6d4", "#10b981", "#38bdf8", "#f59e0b", "#a78bfa", "#fb7185"];
     const TAB_TITLES = {
+      story: "Live System Story",
       overview: "Overview",
       monitoring: "Monitoring",
       services: "Services",
@@ -516,6 +634,26 @@
     let EXPANDED_INCIDENT = null;
     let SELECTED_ESCALATION = null;
     let ESCALATION_DETAIL = null;
+    let STORY_INCIDENT_ID = null;
+    let STORY_DATA = null;
+    let STORY_TOPOLOGY = null;
+    let STORY_EVENTS = [];
+    let STORY_SEEN_SEQS = new Set();
+    let STORY_LAST_SEQ = 0;
+    let STORY_SSE_ABORT = null;
+    let STORY_SSE_MODE = "idle"; // sse | polling | stale
+    let STORY_LAST_OK_AT = 0;
+    let STORY_PROTO_FILTER = "all";
+    let STORY_SELECTED_NODE = null;
+    let STORY_HOVER_NODE = null;
+    let STORY_ZOOM = 1;
+    let STORY_PAN = { x: 0, y: 0 };
+    let STORY_REPLAY_TIMER = null;
+    let STORY_REPLAY_INDEX = -1;
+    let STORY_POLL_TIMER = null;
+    let STORY_POLL_ENABLED = true;
+    let STORY_REQ_ID = 0;
+    let STORY_DISCONNECTED = false;
     let STATE = { overview: null, incidents: [], decisions: [], history: [], escalations: [], policies: null, monitoring: null, lab: null };
 
     function el(tag, attrs = {}, children = []) {
@@ -548,7 +686,7 @@
     }
 
     function fmtNum(v, digits = 1, suffix = "") {
-      return (v != null && Number.isFinite(Number(v))) ? Number(v).toFixed(digits) + suffix : "—";
+      return (v != null && Number.isFinite(Number(v))) ? Number(v).toFixed(digits) + suffix : "N/A";
     }
     function fmtTime(v) { return v ? new Date(v).toLocaleString() : "—"; }
 
@@ -607,9 +745,10 @@
         pl.setAttribute("stroke-width", "2"); pl.setAttribute("points", pts);
         svg.appendChild(pl);
         const last = s.points[s.points.length - 1][1];
+        const peak = Math.max(...s.points.map(p => p[1]));
         legend.push(el("span", { className: "leg-item" }, [
           el("span", { className: "leg-swatch", style: `background:${color}` }),
-          `${s.label}: ${Number(last).toFixed(last >= 10 ? 1 : 2)}${unit}`,
+          `${s.label}: ${Number(last).toFixed(last >= 10 ? 1 : 2)}${unit} (peak ${Number(peak).toFixed(peak >= 10 ? 1 : 2)}${unit})`,
         ]));
       });
 
@@ -674,6 +813,745 @@
       document.getElementById("page-title").textContent = TAB_TITLES[tab] || tab;
       document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
       document.querySelectorAll(".tab-view").forEach(s => s.classList.toggle("hidden", s.id !== `tab-${tab}`));
+      if (tab === "story") {
+        retryStory();
+        startStoryPolling();
+        startStoryStream();
+      } else {
+        STORY_HOVER_NODE = null;
+        stopStoryPolling();
+        stopStoryStream();
+        stopStoryReplay();
+      }
+    }
+
+    function showStoryError(msg) {
+      const box = document.getElementById("story-error");
+      const txt = document.getElementById("story-error-text");
+      if (!box || !txt) return;
+      if (msg) { txt.textContent = msg; box.classList.remove("hidden"); }
+      else { box.classList.add("hidden"); }
+    }
+
+    function mergeStoryEvents(list) {
+      if (!Array.isArray(list)) return;
+      for (const ev of list) {
+        if (!ev || typeof ev !== "object" || ev.seq == null) continue;
+        const seq = Number(ev.seq);
+        if (STORY_SEEN_SEQS.has(seq)) continue;
+        STORY_SEEN_SEQS.add(seq);
+        STORY_EVENTS.push(ev);
+        if (seq > STORY_LAST_SEQ) STORY_LAST_SEQ = seq;
+      }
+      STORY_EVENTS.sort((a, b) => Number(a.seq) - Number(b.seq));
+      if (STORY_EVENTS.length > 200) STORY_EVENTS = STORY_EVENTS.slice(-200);
+    }
+
+    async function fetchStoryTopology() {
+      const topo = await api("/dashboard/api/topology");
+      if (!topo || !Array.isArray(topo.nodes) || !Array.isArray(topo.edges)) {
+        throw new Error("Invalid topology response shape");
+      }
+      STORY_TOPOLOGY = topo;
+    }
+
+    async function fetchStoryEvents(reqId = STORY_REQ_ID, targetIncId = STORY_INCIDENT_ID) {
+      const incPart = targetIncId ? `&incident_id=${encodeURIComponent(targetIncId)}` : "";
+      const res = await api(`/dashboard/api/story/events?after_seq=${STORY_LAST_SEQ}${incPart}`);
+      if (!res || !Array.isArray(res.events)) throw new Error("Invalid story events response shape");
+      // Ignore stale responses if incident changed or a newer request started.
+      if (reqId !== STORY_REQ_ID || targetIncId !== STORY_INCIDENT_ID) return;
+      mergeStoryEvents(res.events);
+    }
+
+    async function startStoryStream() {
+      stopStoryStream();
+      if (!STORY_POLL_ENABLED || !TOKEN || typeof fetch !== "function") return;
+      const ctrl = new AbortController();
+      STORY_SSE_ABORT = ctrl;
+      const streamIncId = STORY_INCIDENT_ID;
+      const incPart = streamIncId ? `&incident_id=${encodeURIComponent(streamIncId)}` : "";
+      try {
+        const resp = await fetch(`/dashboard/api/story/stream?after_seq=${STORY_LAST_SEQ}${incPart}`, {
+          headers: { "Authorization": `Bearer ${TOKEN}`, "Last-Event-ID": String(STORY_LAST_SEQ) },
+          signal: ctrl.signal,
+        });
+        if (!resp.ok || !resp.body) throw new Error(`SSE HTTP ${resp.status}`);
+        STORY_SSE_MODE = "sse";
+        STORY_DISCONNECTED = false;
+        const reader = resp.body.getReader();
+        const dec = new TextDecoder();
+        let buf = "";
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (ctrl.signal.aborted || streamIncId !== STORY_INCIDENT_ID) break;
+          buf += dec.decode(value, { stream: true });
+          const frames = buf.split("\n\n");
+          buf = frames.pop() || "";
+          for (const frame of frames) {
+            const dataLine = frame.split("\n").find(l => l.startsWith("data: "));
+            if (dataLine) {
+              try {
+                const ev = JSON.parse(dataLine.slice(6));
+                mergeStoryEvents([ev]);
+                STORY_LAST_OK_AT = Date.now();
+                STORY_DISCONNECTED = false;
+                renderStory();
+              } catch {}
+            } else if (frame.startsWith(":")) {
+              STORY_LAST_OK_AT = Date.now();
+              STORY_DISCONNECTED = false;
+            }
+          }
+        }
+        if (ACTIVE_TAB === "story" && STORY_POLL_ENABLED && !ctrl.signal.aborted && streamIncId === STORY_INCIDENT_ID) {
+          // Catch up any missed events after reconnect
+          fetchStoryEvents(STORY_REQ_ID, STORY_INCIDENT_ID).then(() => renderStory()).catch(() => {});
+          setTimeout(() => { if (ACTIVE_TAB === "story" && STORY_POLL_ENABLED) startStoryStream(); }, 1000);
+        }
+      } catch (e) {
+        if (ctrl.signal.aborted) return;
+        STORY_SSE_MODE = "polling";
+        STORY_DISCONNECTED = true;
+        renderStory();
+      }
+    }
+    function stopStoryStream() {
+      if (STORY_SSE_ABORT) { try { STORY_SSE_ABORT.abort(); } catch {} STORY_SSE_ABORT = null; }
+    }
+
+    function startStoryPolling() {
+      stopStoryPolling();
+      if (!STORY_POLL_ENABLED || !TOKEN) return;
+      STORY_POLL_TIMER = setInterval(() => {
+        if (ACTIVE_TAB === "story" && STORY_POLL_ENABLED && TOKEN) {
+          fetchStory();
+          if (STORY_SSE_MODE !== "sse") fetchStoryEvents().then(() => renderStory()).catch(() => {});
+        }
+      }, 3000);
+    }
+    function stopStoryPolling() {
+      if (STORY_POLL_TIMER) { clearInterval(STORY_POLL_TIMER); STORY_POLL_TIMER = null; }
+    }
+    function toggleStoryPolling() {
+      STORY_POLL_ENABLED = !STORY_POLL_ENABLED;
+      document.getElementById("story-poll-btn").textContent = STORY_POLL_ENABLED ? "Live: ON" : "Live: OFF";
+      if (STORY_POLL_ENABLED) { retryStory(); startStoryPolling(); startStoryStream(); }
+      else { stopStoryPolling(); stopStoryStream(); }
+    }
+
+    function resetStoryState() {
+      STORY_REQ_ID += 1;
+      STORY_EVENTS = [];
+      STORY_SEEN_SEQS = new Set();
+      STORY_LAST_SEQ = 0;
+      STORY_HOVER_NODE = null;
+      STORY_DISCONNECTED = false;
+      stopStoryReplay();
+    }
+
+    function selectStoryIncident(val) {
+      STORY_INCIDENT_ID = val ? Number(val) : null;
+      resetStoryState();
+      retryStory();
+      startStoryStream();
+    }
+
+    function setStoryProto(proto) {
+      STORY_PROTO_FILTER = proto;
+      document.querySelectorAll("[data-proto]").forEach(b => b.classList.toggle("active", b.dataset.proto === proto));
+      renderStory();
+    }
+    function zoomStory(delta) {
+      STORY_ZOOM = Math.max(0.6, Math.min(2.0, Number((STORY_ZOOM + delta).toFixed(2))));
+      renderStory();
+    }
+    function resetStoryView() { STORY_ZOOM = 1; STORY_PAN = { x: 0, y: 0 }; renderStory(); }
+
+    function startStoryReplay() {
+      if (!STORY_EVENTS.length) return;
+      stopStoryReplay();
+      STORY_REPLAY_INDEX = 0;
+      document.getElementById("story-replay-banner").classList.remove("hidden");
+      renderStory();
+      STORY_REPLAY_TIMER = setInterval(() => {
+        if (STORY_REPLAY_INDEX >= STORY_EVENTS.length - 1) { stopStoryReplay(); return; }
+        STORY_REPLAY_INDEX += 1;
+        renderStory();
+      }, 900);
+    }
+    function stopStoryReplay() {
+      if (STORY_REPLAY_TIMER) { clearInterval(STORY_REPLAY_TIMER); STORY_REPLAY_TIMER = null; }
+      STORY_REPLAY_INDEX = -1;
+      const bar = document.getElementById("story-replay-banner");
+      if (bar) bar.classList.add("hidden");
+    }
+
+    async function retryStory() {
+      showStoryError("");
+      const reqId = ++STORY_REQ_ID;
+      const targetIncId = STORY_INCIDENT_ID;
+      try {
+        await Promise.all([
+          STORY_TOPOLOGY ? Promise.resolve() : fetchStoryTopology(),
+          fetchStory(reqId, targetIncId),
+          fetchStoryEvents(reqId, targetIncId),
+        ]);
+        if (reqId !== STORY_REQ_ID || targetIncId !== STORY_INCIDENT_ID) return;
+        STORY_DISCONNECTED = false;
+        renderStory();
+      } catch (e) {
+        if (reqId !== STORY_REQ_ID || targetIncId !== STORY_INCIDENT_ID) return;
+        STORY_DISCONNECTED = true;
+        showStoryError(`Live System Story data error: ${e.message}`);
+        renderStory();
+      }
+    }
+
+    async function fetchStory(reqId = ++STORY_REQ_ID, targetIncId = STORY_INCIDENT_ID) {
+      try {
+        const q = targetIncId ? `?incident_id=${encodeURIComponent(targetIncId)}` : "";
+        const data = await api(`/dashboard/api/story${q}`);
+        if (reqId !== STORY_REQ_ID || targetIncId !== STORY_INCIDENT_ID) return;
+        if (!data || typeof data !== "object" || typeof data.services !== "object" || data.services === null) {
+          throw new Error("Invalid story snapshot response shape");
+        }
+        if (data.active_simulations != null && (typeof data.active_simulations !== "object" || Array.isArray(data.active_simulations))) {
+          throw new Error("active_simulations must be an object keyed by target");
+        }
+        STORY_DATA = data;
+        STORY_LAST_OK_AT = Date.now();
+        STORY_DISCONNECTED = false;
+        if (STORY_SSE_MODE === "stale") STORY_SSE_MODE = "polling";
+        showStoryError("");
+        renderStory();
+      } catch (e) {
+        if (reqId !== STORY_REQ_ID || targetIncId !== STORY_INCIDENT_ID) return;
+        STORY_SSE_MODE = "stale";
+        STORY_DISCONNECTED = true;
+        showStoryError(`Failed to refresh story snapshot: ${e.message}`);
+        renderStory();
+      }
+    }
+
+    async function triggerStory() {
+      const btn = document.getElementById("story-trigger-btn");
+      btn.disabled = true; btn.textContent = "Running...";
+      stopStoryReplay();
+      try {
+        const scenario = document.getElementById("story-scenario").value;
+        const duration = Number(document.getElementById("story-duration").value) || 25;
+        const res = await api("/dashboard/api/lab/trigger", {
+          method: "POST",
+          body: JSON.stringify({ scenario, duration_seconds: duration, auto_recover: true }),
+        });
+        STORY_INCIDENT_ID = (res.recovery_pipeline && res.recovery_pipeline.incident_id) || (res.simulation && res.simulation.incident_id) || null;
+        resetStoryState();
+        await retryStory();
+        startStoryStream();
+        await refreshAll();
+      } catch (e) {
+        showStoryError("Story trigger error: " + e.message);
+      } finally {
+        btn.disabled = false; btn.textContent = "▶ Trigger Story";
+      }
+    }
+
+    async function resetStory() {
+      stopStoryReplay();
+      try {
+        await api("/dashboard/api/lab/restore", { method: "POST" });
+        STORY_INCIDENT_ID = null;
+        await retryStory();
+        await refreshAll();
+      } catch (e) {
+        showStoryError("Reset error: " + e.message);
+      }
+    }
+
+    function storyColor(st) {
+      const s = String(st || "").toLowerCase();
+      if (["healthy","ready","passed","resolved","recovered","verified_resolved","verification_pass"].includes(s)) return "#10b981";
+      if (["recovering","action_start","in_progress"].includes(s)) return "#06b6d4";
+      if (["degraded","pending","escalated","inconclusive","open","acknowledged","investigating","at_risk","injected","restored"].includes(s)) return "#f59e0b";
+      if (["failed","unhealthy","unreachable","offline","rejected","verification_fail"].includes(s)) return "#ef4444";
+      return "#64748b";
+    }
+
+    function renderStoryInspector(d, nodeInfo) {
+      const box = document.getElementById("story-inspector");
+      if (!box) return;
+      const nid = STORY_SELECTED_NODE;
+      if (!nid) {
+        box.replaceChildren(
+          el("h3", {}, "Node Inspector"),
+          el("div", { style: "color:var(--muted);" }, "Click (or Tab + Enter) any node on the map to inspect status, real metrics, active incident, decision, and events."),
+        );
+        return;
+      }
+      const svcs = d.services || {};
+      const deps = d.dependencies || {};
+      const nodeData = svcs[nid] || { status: deps[nid] || "unknown", metrics: {} };
+      const computed = (nodeInfo && nodeInfo[nid]) || { status: nodeData.status || "unknown", note: "" };
+      const m = nodeData.metrics || {};
+      const inc = d.incident || {};
+      const dec = d.decision || {};
+      const esc = d.escalation || null;
+      const nodeEvents = STORY_EVENTS.filter(ev => ev.node === nid).slice(-5).reverse();
+      box.replaceChildren(
+        el("div", { style: "display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;" }, [
+          el("h3", { style: "margin:0;" }, nid),
+          el("button", { className: "secondary small", onClick: () => { STORY_SELECTED_NODE = null; renderStory(); } }, "×"),
+        ]),
+        el("div", { style: "margin-bottom:8px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;" }, [
+          "Status: ",
+          badge(computed.status),
+          computed.note ? el("span", { style: "font-size:0.74rem;color:#fbbf24;" }, computed.note) : null,
+          esc && inc.affected_service === nid ? badge(`escalation:${esc.status}`) : null,
+        ]),
+        el("div", { className: "kv", style: "margin-bottom:8px;" }, [
+          el("small", {}, "Metrics (5m real)"),
+          `CPU: ${fmtNum(m.cpu_percent, 1, "%")} · Mem: ${fmtNum(m.memory_rss_mb, 1, " MiB")}\np95: ${m.p95_latency_seconds != null ? (Number(m.p95_latency_seconds) * 1000).toFixed(1) + " ms" : "N/A"} · Err: ${m.http_error_rate != null ? (Number(m.http_error_rate) * 100).toFixed(2) + "%" : "N/A"}`,
+        ]),
+        inc.id && inc.affected_service === nid
+          ? el("div", { className: "kv", style: "margin-bottom:8px;" }, [
+              el("small", {}, `Incident #${inc.id}`),
+              `${inc.failure_type} (${inc.status})`,
+              dec.id ? el("div", { style: "margin-top:4px;color:var(--muted);" }, `Decision: ${dec.recommended_action} [${dec.recommender_source}]`) : null,
+            ])
+          : null,
+        el("div", { style: "font-size:0.72rem;color:var(--muted);text-transform:uppercase;margin:8px 0 4px;" }, "Recent Node Events"),
+        nodeEvents.length
+          ? el("div", { style: "display:grid;gap:4px;" }, nodeEvents.map(ev => el("div", { style: "font-size:0.75rem;padding:4px 6px;background:rgba(7,18,38,.7);border-radius:6px;" }, [
+              el("code", { style: "margin-right:4px;" }, ev.type),
+              ev.detail,
+            ])))
+          : el("div", { style: "color:var(--muted);font-size:0.76rem;" }, "No events for this node."),
+      );
+    }
+
+    // Single source of truth for node status: failed > degraded > recovering > healthy > unknown (plus at_risk)
+    function computeStoryNodeStatus(id, d, visibleEvents) {
+      const rank = { unknown: 0, healthy: 1, at_risk: 2, recovering: 3, degraded: 4, failed: 5 };
+      const bump = (cur, next) => (rank[next] > rank[cur] ? next : cur);
+      const svcs = d.services || {};
+      const deps = d.dependencies || {};
+      const rawHealth = String((svcs[id] && svcs[id].status) || deps[id] || "unknown").toLowerCase();
+      let st = "unknown";
+      if (["failed","unhealthy","unreachable","offline"].includes(rawHealth)) st = "failed";
+      else if (["degraded"].includes(rawHealth)) st = "degraded";
+      else if (["at_risk"].includes(rawHealth)) st = "at_risk";
+      else if (["recovering"].includes(rawHealth)) st = "recovering";
+      else if (["healthy","ready"].includes(rawHealth)) st = "healthy";
+
+      // Active simulations (dict keyed by target) — handle simultaneous & short faults
+      let simActiveForNode = false;
+      for (const [target, sim] of Object.entries(d.active_simulations || {})) {
+        const t = String((sim && sim.target_service) || target);
+        if (t === id) {
+          simActiveForNode = true;
+          const ft = String((sim && sim.failure_type) || "").toLowerCase();
+          st = bump(st, ["crash","connection_failure","http_500","http_503"].includes(ft) ? "failed" : "degraded");
+        }
+      }
+
+      // Derive from incident's stored event history (no green before verification_pass or fault removal)
+      const nodeEvents = (visibleEvents || []).filter(e => e && e.node === id);
+      let verifiedPass = false;
+      let sawImpact = false;
+      let sawDegraded = false;
+      let sawRecovering = false;
+      if (nodeEvents.length) {
+        for (const ev of nodeEvents) {
+          const tp = String(ev.type || "").toLowerCase();
+          const es = String(ev.status || "").toLowerCase();
+          if (tp === "verification_pass" && es === "passed") {
+            verifiedPass = true; sawImpact = false; sawDegraded = false; sawRecovering = false;
+          } else if (tp === "verification_fail" || (tp === "action_end" && es === "failed")) {
+            verifiedPass = false; sawImpact = true;
+          } else if (tp === "detected" && es === "anomaly") {
+            verifiedPass = false; sawImpact = true;
+          } else if (tp === "injected" || tp === "escalated" || tp === "verification_inconclusive" || (tp === "safety" && es === "rejected")) {
+            verifiedPass = false; sawDegraded = true;
+          } else if (tp === "action_start") {
+            verifiedPass = false; sawRecovering = true;
+          } else if (tp === "restored") {
+            // restore != self-healed verified recovery
+            if (!verifiedPass) sawDegraded = true;
+          }
+        }
+      }
+
+      // If fault is gone AND fresh live health passes without self-healed verification, show healthy with honest note
+      let note = "";
+      const faultRemovedNotHealed = (!simActiveForNode && rawHealth === "healthy" && (sawImpact || sawDegraded) && !verifiedPass);
+      if (faultRemovedNotHealed) {
+        st = "healthy";
+        note = "fault removed, not self-healed";
+      } else if (sawImpact) {
+        st = bump(st, "failed");
+      } else if (sawDegraded) {
+        st = bump(st, "degraded");
+      } else if (sawRecovering) {
+        st = bump(st, "recovering");
+      } else if (verifiedPass) {
+        st = bump(st, "healthy");
+      }
+
+      // If active incident target is still unhealthy/unresolved while fault is active, never show green
+      const inc = d.incident;
+      if (inc && inc.affected_service === id && d.stage !== "verified_resolved" && d.stage !== "healthy_baseline" && !faultRemovedNotHealed) {
+        if (st === "healthy") st = "degraded";
+      }
+      return { status: st, note, faultRemovedNotHealed };
+    }
+
+    function applyStoryHoverClasses(hoverId) {
+      const svg = document.querySelector("#story-map svg");
+      if (!svg) return;
+      const nodes = svg.querySelectorAll("g.node-focus");
+      const edges = svg.querySelectorAll("line.story-edge");
+      const labels = svg.querySelectorAll("text.story-edge-lbl");
+      if (!hoverId) {
+        nodes.forEach(g => g.classList.remove("node-dim"));
+        edges.forEach(l => l.classList.remove("edge-dim"));
+        labels.forEach(t => t.classList.remove("edge-dim"));
+        return;
+      }
+      const related = new Set([hoverId]);
+      edges.forEach(l => {
+        const f = l.getAttribute("data-from");
+        const t = l.getAttribute("data-to");
+        if (f === hoverId || t === hoverId) {
+          related.add(f); related.add(t);
+          l.classList.remove("edge-dim");
+        } else {
+          l.classList.add("edge-dim");
+        }
+      });
+      labels.forEach(lbl => {
+        const f = lbl.getAttribute("data-from");
+        const t = lbl.getAttribute("data-to");
+        if (f === hoverId || t === hoverId) lbl.classList.remove("edge-dim");
+        else lbl.classList.add("edge-dim");
+      });
+      nodes.forEach(g => {
+        const id = g.getAttribute("data-node-id");
+        if (related.has(id)) g.classList.remove("node-dim");
+        else g.classList.add("node-dim");
+      });
+    }
+
+    // Build the 5-stage rail strictly from the incident's stored event history + snapshot fallback
+    function deriveStoryStageRail(d, visibleEvents, disconnected) {
+      const stages = [
+        { key: "detection", num: "1", label: "Detection", state: "" },
+        { key: "diagnosis", num: "2", label: "Diagnosis", state: "" },
+        { key: "safety", num: "3", label: "Safety", state: "" },
+        { key: "action", num: "4", label: "Action", state: "" },
+        { key: "verification", num: "5", label: "Verification", state: "" },
+      ];
+      const byKey = Object.fromEntries(stages.map(s => [s.key, s]));
+      const inc = d.incident || {};
+      const evs = (visibleEvents || []).filter(e => !inc.id || e.incident_id == null || Number(e.incident_id) === Number(inc.id));
+      let hasBlocked = false, hasFailed = false, hasEscalated = false, hasVerified = false;
+
+      for (const ev of evs) {
+        const tp = String(ev.type || "").toLowerCase();
+        const es = String(ev.status || "").toLowerCase();
+        if (tp === "injected" || tp === "evidence" || tp === "detected") {
+          byKey.detection.state = (tp === "detected" && es === "anomaly") ? "warn" : (byKey.detection.state || "active");
+        } else if (tp === "diagnosis") {
+          byKey.detection.state = byKey.detection.state || "done";
+          byKey.diagnosis.state = "done";
+        } else if (tp === "safety") {
+          byKey.diagnosis.state = byKey.diagnosis.state || "done";
+          if (es === "rejected" || es === "blocked") { byKey.safety.state = "err"; hasBlocked = true; }
+          else { byKey.safety.state = "done"; }
+        } else if (tp === "authorized") {
+          byKey.safety.state = "done";
+        } else if (tp === "escalated") {
+          byKey.safety.state = byKey.safety.state === "err" ? "err" : "warn";
+          byKey.action.state = "warn";
+          hasEscalated = true;
+        } else if (tp === "action_start") {
+          byKey.action.state = "active";
+        } else if (tp === "action_end") {
+          if (es === "success") byKey.action.state = "done";
+          else if (es === "failed") { byKey.action.state = "err"; hasFailed = true; }
+          else { byKey.action.state = "warn"; hasBlocked = true; }
+        } else if (tp === "verification_pass") {
+          byKey.action.state = byKey.action.state || "done";
+          byKey.verification.state = "done";
+          hasVerified = true;
+        } else if (tp === "verification_fail") {
+          byKey.verification.state = "err"; hasFailed = true;
+        } else if (tp === "verification_inconclusive") {
+          byKey.verification.state = "warn"; hasEscalated = true;
+        }
+      }
+
+      // Fallback to snapshot stage when stored events are sparse (older incidents before migration 0012)
+      if (!evs.length && d.stage && d.stage !== "healthy_baseline") {
+        if (d.stage === "verified_resolved") stages.forEach(s => { s.state = "done"; });
+        else if (d.stage === "blocked") { byKey.detection.state = "done"; byKey.diagnosis.state = "done"; byKey.safety.state = "err"; hasBlocked = true; }
+        else if (d.stage === "escalated") { byKey.detection.state = "done"; byKey.diagnosis.state = "done"; byKey.safety.state = "warn"; byKey.action.state = "warn"; hasEscalated = true; }
+        else if (d.stage === "failed") { byKey.detection.state = "done"; byKey.diagnosis.state = "done"; byKey.safety.state = "done"; byKey.action.state = "err"; hasFailed = true; }
+        else if (d.stage === "recovering") { byKey.detection.state = "done"; byKey.diagnosis.state = "done"; byKey.safety.state = "done"; byKey.action.state = "active"; }
+        else if (d.stage === "ai_diagnosis") { byKey.detection.state = "done"; byKey.diagnosis.state = "active"; }
+        else { byKey.detection.state = "active"; }
+      }
+
+      // Never allow green verification pill while disconnected or without verified outcome
+      if (disconnected && !hasVerified && d.stage !== "verified_resolved") {
+        const lastActive = stages.find(s => !s.state || s.state === "active");
+        if (lastActive) lastActive.state = "warn";
+      }
+      let tag = "";
+      if (disconnected) tag = "DISCONNECTED";
+      else if (hasFailed) tag = "FAILED";
+      else if (hasBlocked) tag = "BLOCKED";
+      else if (hasEscalated) tag = "ESCALATED";
+      return { stages, tag };
+    }
+
+    function renderStory() {
+      const d = STORY_DATA; if (!d) return;
+      const visibleEvents = STORY_REPLAY_INDEX >= 0 ? STORY_EVENTS.slice(0, STORY_REPLAY_INDEX + 1) : STORY_EVENTS;
+      const stale = STORY_DISCONNECTED || (STORY_LAST_OK_AT > 0 && (Date.now() - STORY_LAST_OK_AT > 15000));
+      const polledEl = document.getElementById("story-polled-at");
+      const modeLbl = STORY_REPLAY_INDEX >= 0 ? "REPLAY" : (STORY_DISCONNECTED ? "DISCONNECTED" : (stale ? "STALE" : STORY_SSE_MODE.toUpperCase()));
+      polledEl.className = stale ? "story-stale" : "";
+      polledEl.textContent = `${modeLbl} · ${d.polled_at ? new Date(d.polled_at).toLocaleTimeString() : ""}`;
+
+      // Populate multi-incident selector
+      const sel = document.getElementById("story-incident-select");
+      if (sel && Array.isArray(d.recent_incidents)) {
+        const curVal = STORY_INCIDENT_ID ? String(STORY_INCIDENT_ID) : "";
+        sel.replaceChildren(
+          el("option", { value: "" }, "Latest incident"),
+          ...d.recent_incidents.map(i => el("option", { value: String(i.id) }, `#${i.id} ${i.affected_service} (${i.status})`)),
+        );
+        sel.value = curVal;
+      }
+
+      // 5-stage rail built from incident's stored event history (shows blocked/failed/escalated/disconnected)
+      const rail = deriveStoryStageRail(d, visibleEvents, STORY_DISCONNECTED);
+      mount("story-stages", rail.stages.map((s, idx) => {
+        const cls = s.state ? `story-stage ${s.state}` : "story-stage";
+        const suffix = (rail.tag && idx === 4) ? ` · ${rail.tag}` : "";
+        return el("div", { className: cls }, [el("div", {}, `STAGE ${s.num}${suffix}`), el("strong", {}, s.label)]);
+      }));
+
+      // Active simulations: API returns OBJECT keyed by target (never call .map directly)
+      const activeSimEntries = Object.entries(d.active_simulations || {});
+      const activeSimTargets = new Set(activeSimEntries.map(([target, s]) => String((s && s.target_service) || target)));
+
+      const topo = STORY_TOPOLOGY || { nodes: [], edges: [] };
+      const rpsMap = d.traffic_rps || {};
+      const inc = d.incident || {};
+
+      // Always clear hover dim on re-render so map defaults to full opacity
+      STORY_HOVER_NODE = null;
+
+      // Compute node status once for every node using the unified precedence function
+      const nodeInfo = {};
+      for (const n of topo.nodes) {
+        nodeInfo[n.id] = computeStoryNodeStatus(n.id, d, visibleEvents);
+      }
+      const statusForNode = id => (nodeInfo[id] && nodeInfo[id].status) || "unknown";
+
+      // Failure propagates from callee (e.to) to caller (e.from) ONLY; never mark healthy callees as at_risk
+      const allEdges = topo.edges.filter(e => STORY_PROTO_FILTER === "all" || e.protocol === STORY_PROTO_FILTER);
+      for (const e of topo.edges) {
+        const toSt = statusForNode(e.to);
+        if ((toSt === "failed" || toSt === "degraded") && statusForNode(e.from) === "healthy") {
+          nodeInfo[e.from] = { ...nodeInfo[e.from], status: "at_risk" };
+        }
+      }
+
+      const byId = Object.fromEntries(topo.nodes.map(n => [n.id, n]));
+      const svgNS = "http://www.w3.org/2000/svg";
+      const svg = document.createElementNS(svgNS, "svg");
+      svg.setAttribute("viewBox", "0 0 925 365");
+      svg.setAttribute("style", "width:100%;min-width:720px;height:auto;display:block;cursor:grab;");
+      svg.addEventListener("pointerleave", () => { STORY_HOVER_NODE = null; applyStoryHoverClasses(null); });
+      svg.addEventListener("mouseleave", () => { STORY_HOVER_NODE = null; applyStoryHoverClasses(null); });
+
+      const defs = document.createElementNS(svgNS, "defs");
+      const marker = document.createElementNS(svgNS, "marker");
+      marker.setAttribute("id", "arrowHead"); marker.setAttribute("viewBox", "0 0 10 10");
+      marker.setAttribute("refX", "8"); marker.setAttribute("refY", "5");
+      marker.setAttribute("markerWidth", "5.5"); marker.setAttribute("markerHeight", "5.5");
+      marker.setAttribute("orient", "auto-start-reverse");
+      const mPath = document.createElementNS(svgNS, "path");
+      mPath.setAttribute("d", "M 0 0 L 10 5 L 0 10 z"); mPath.setAttribute("fill", "#38bdf8");
+      marker.appendChild(mPath); defs.appendChild(marker); svg.appendChild(defs);
+
+      const viewport = document.createElementNS(svgNS, "g");
+      viewport.setAttribute("transform", `translate(${STORY_PAN.x}, ${STORY_PAN.y}) scale(${STORY_ZOOM})`);
+      svg.appendChild(viewport);
+
+      // Drag to pan
+      let dragging = false, sx = 0, sy = 0;
+      svg.addEventListener("pointerdown", ev => { if (ev.target.closest(".node-focus")) return; dragging = true; sx = ev.clientX - STORY_PAN.x; sy = ev.clientY - STORY_PAN.y; });
+      svg.addEventListener("pointermove", ev => { if (!dragging) return; STORY_PAN = { x: ev.clientX - sx, y: ev.clientY - sy }; viewport.setAttribute("transform", `translate(${STORY_PAN.x}, ${STORY_PAN.y}) scale(${STORY_ZOOM})`); });
+      svg.addEventListener("pointerup", () => { dragging = false; });
+
+      // Nested group box around background-job-service + worker + scheduler
+      const groupBox = document.createElementNS(svgNS, "rect");
+      groupBox.setAttribute("x", "280"); groupBox.setAttribute("y", "172");
+      groupBox.setAttribute("width", "378"); groupBox.setAttribute("height", "126");
+      groupBox.setAttribute("rx", "12"); groupBox.setAttribute("fill", "rgba(14,165,233,0.08)");
+      groupBox.setAttribute("stroke", "rgba(56,189,248,0.5)"); groupBox.setAttribute("stroke-dasharray", "5 4");
+      viewport.appendChild(groupBox);
+
+      for (const e of allEdges) {
+        const na = byId[e.from], nb = byId[e.to];
+        if (!na || !nb) continue;
+        // Edge color follows callee->caller impact direction ONLY (never redden caller->healthy callee)
+        const callerSt = statusForNode(e.from), calleeSt = statusForNode(e.to);
+        const calleeBad = (calleeSt === "failed" || calleeSt === "degraded");
+        const callerBad = (callerSt === "failed" || callerSt === "degraded");
+        const impacted = calleeBad && callerBad;
+        const atRisk = calleeBad && callerSt === "at_risk";
+        const hasTraffic = Number(rpsMap[e.from] || 0) > 0 || Number(rpsMap[e.to] || 0) > 0;
+        const line = document.createElementNS(svgNS, "line");
+        line.setAttribute("x1", na.x); line.setAttribute("y1", na.y);
+        line.setAttribute("x2", nb.x); line.setAttribute("y2", nb.y);
+        line.setAttribute("data-from", e.from); line.setAttribute("data-to", e.to);
+        line.setAttribute("marker-end", "url(#arrowHead)");
+        line.setAttribute("stroke", impacted ? "#ef4444" : (atRisk ? "#f59e0b" : "#2dd4bf"));
+        line.setAttribute("stroke-width", impacted ? "2.6" : "2");
+        let cls = "story-edge";
+        if (impacted) cls += " edge-impact";
+        else if (atRisk) cls += " edge-at-risk";
+        else if (hasTraffic) cls += " edge-flow";
+        line.setAttribute("class", cls);
+        viewport.appendChild(line);
+
+        const lbl = document.createElementNS(svgNS, "text");
+        lbl.setAttribute("class", "story-edge-lbl");
+        lbl.setAttribute("data-from", e.from); lbl.setAttribute("data-to", e.to);
+        lbl.setAttribute("x", ((na.x + nb.x) / 2).toFixed(1));
+        lbl.setAttribute("y", ((na.y + nb.y) / 2 - 4).toFixed(1));
+        lbl.setAttribute("text-anchor", "middle");
+        lbl.setAttribute("fill", "#cbd5e1");
+        lbl.setAttribute("font-size", "8.5");
+        lbl.setAttribute("font-weight", "600");
+        lbl.textContent = e.topic ? `kafka:${e.topic}` : e.protocol;
+        viewport.appendChild(lbl);
+      }
+
+      for (const n of topo.nodes) {
+        const info = nodeInfo[n.id] || { status: "unknown", note: "" };
+        const st = info.status;
+        const col = storyColor(st);
+        const isTarget = inc.affected_service === n.id || activeSimTargets.has(n.id);
+        const g = document.createElementNS(svgNS, "g");
+        g.setAttribute("class", "node-focus");
+        g.setAttribute("data-node-id", n.id);
+        g.setAttribute("tabindex", "0");
+        g.setAttribute("role", "button");
+        g.setAttribute("aria-label", `${n.label}: ${st}${info.note ? " (" + info.note + ")" : ""}`);
+        g.setAttribute("style", "cursor:pointer;");
+        g.addEventListener("mouseenter", () => { STORY_HOVER_NODE = n.id; applyStoryHoverClasses(n.id); });
+        g.addEventListener("mouseleave", () => { STORY_HOVER_NODE = null; applyStoryHoverClasses(null); });
+        g.addEventListener("click", () => { STORY_HOVER_NODE = null; STORY_SELECTED_NODE = n.id; applyStoryHoverClasses(null); renderStoryInspector(d, nodeInfo); });
+        g.addEventListener("keydown", ev => {
+          if (ev.key === "Escape") { STORY_HOVER_NODE = null; applyStoryHoverClasses(null); }
+          else if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); STORY_HOVER_NODE = null; STORY_SELECTED_NODE = n.id; applyStoryHoverClasses(null); renderStoryInspector(d, nodeInfo); }
+        });
+
+        if (isTarget || st === "failed" || st === "degraded") {
+          const ring = document.createElementNS(svgNS, "rect");
+          ring.setAttribute("x", n.x - 74); ring.setAttribute("y", n.y - 29);
+          ring.setAttribute("width", 148); ring.setAttribute("height", 58);
+          ring.setAttribute("rx", 13); ring.setAttribute("fill", "none");
+          ring.setAttribute("stroke", col); ring.setAttribute("stroke-width", "2.2");
+          ring.setAttribute("class", "node-pulse");
+          g.appendChild(ring);
+        }
+        const rect = document.createElementNS(svgNS, "rect");
+        rect.setAttribute("class", "node-box");
+        rect.setAttribute("x", n.x - 68); rect.setAttribute("y", n.y - 23);
+        rect.setAttribute("width", 136); rect.setAttribute("height", 46);
+        rect.setAttribute("rx", 10); rect.setAttribute("fill", "#0c1e3a");
+        rect.setAttribute("stroke", STORY_SELECTED_NODE === n.id ? "#38bdf8" : col);
+        rect.setAttribute("stroke-width", isTarget || STORY_SELECTED_NODE === n.id ? "2.6" : "1.8");
+        g.appendChild(rect);
+        const dot = document.createElementNS(svgNS, "circle");
+        dot.setAttribute("cx", n.x - 52); dot.setAttribute("cy", n.y - 4);
+        dot.setAttribute("r", 4.5); dot.setAttribute("fill", col);
+        g.appendChild(dot);
+        const txt = document.createElementNS(svgNS, "text");
+        txt.setAttribute("x", n.x - 41); txt.setAttribute("y", n.y - 1);
+        txt.setAttribute("fill", "#f1f5f9"); txt.setAttribute("font-size", "10.5"); txt.setAttribute("font-weight", "700");
+        txt.textContent = n.label;
+        g.appendChild(txt);
+        const sub = document.createElementNS(svgNS, "text");
+        sub.setAttribute("x", n.x - 41); sub.setAttribute("y", n.y + 13);
+        sub.setAttribute("fill", col); sub.setAttribute("font-size", "8.2"); sub.setAttribute("font-weight", "600");
+        sub.textContent = info.faultRemovedNotHealed ? "HEALTHY · FAULT REMOVED" : String(st).toUpperCase().replace("_", " ");
+        g.appendChild(sub);
+        viewport.appendChild(g);
+      }
+      mount("story-map", svg);
+      renderStoryInspector(d, nodeInfo);
+
+      // Compact Incident/AI/Safety/Verification panels
+      const ml = d.ml_finding;
+      const dec = d.decision;
+      const hist = d.recovery_history;
+      const esc = d.escalation;
+      const av = (dec && dec.app_verification) || null;
+      mount("story-panels", [
+        el("div", { className: "story-panel" }, [
+          el("h3", {}, "Incident & ML / Rule Signal"),
+          inc.id
+            ? el("div", { style: "font-size:0.82rem;" }, [
+                el("div", {}, [el("strong", {}, `#${inc.id} ${inc.affected_service}`), " ", badge(inc.status)]),
+                el("div", { style: "color:var(--muted);margin-top:4px;" }, `Signal: ${inc.failure_type} (${inc.severity})`),
+                ml ? el("div", { style: "margin-top:6px;" }, [badge(ml.detector_source), ` ${ml.anomaly_type} (${Number(ml.anomaly_score).toFixed(3)})`]) : el("div", { style: "color:var(--muted);margin-top:6px;" }, "No ML observation recorded."),
+              ])
+            : el("div", { className: "empty" }, "System at baseline — no incident selected."),
+        ]),
+        el("div", { className: "story-panel" }, [
+          el("h3", {}, "Diagnosis & Safety"),
+          dec
+            ? el("div", { style: "font-size:0.82rem;" }, [
+                el("div", {}, [el("code", {}, dec.recommended_action), " ", badge(dec.safety_approved ? "approved" : "rejected")]),
+                el("div", { style: "margin-top:4px;" }, `Cause: ${dec.diagnosed_root_cause} (conf ${Number(dec.confidence).toFixed(2)})`),
+                el("div", { style: "color:var(--muted);margin-top:4px;font-size:0.78rem;" }, [badge(dec.recommender_source), dec.model_name ? ` / ${dec.model_name}` : ""]),
+                (dec.safety_reasons || []).length ? el("div", { style: "color:#fbbf24;margin-top:4px;font-size:0.76rem;" }, dec.safety_reasons.join("; ")) : null,
+              ])
+            : el("div", { className: "empty" }, "Awaiting diagnosis."),
+        ]),
+        el("div", { className: "story-panel" }, [
+          el("h3", {}, "Recovery & Verification"),
+          el("div", { style: "font-size:0.82rem;" }, [
+            hist ? el("div", {}, [`${hist.action}: `, badge(hist.outcome), " · Verify: ", badge(hist.verification_status || "pending")]) : el("div", { style: "color:var(--muted);" }, "No coordinator execution."),
+            esc ? el("div", { style: "margin-top:6px;" }, [`Escalation #${esc.id} (${esc.team}): `, badge(esc.status)]) : null,
+            av && av.checks ? el("div", { style: "margin-top:6px;font-size:0.75rem;color:var(--muted);" }, Object.entries(av.checks).map(([k, v]) => `${k}: ${v === true ? "PASS" : (v === false ? "FAIL" : v)}`).join(" · ")) : null,
+          ]),
+        ]),
+      ]);
+
+      // Append-only event queue (supports Replay slicing)
+      const displayed = STORY_REPLAY_INDEX >= 0 ? STORY_EVENTS.slice(0, STORY_REPLAY_INDEX + 1) : STORY_EVENTS;
+      mount("story-timeline", displayed.length
+        ? displayed.slice().reverse().map(e => el("div", { className: "story-evt" }, [
+            el("div", {}, [
+              el("span", { style: "color:var(--muted);margin-right:6px;font-size:0.74rem;" }, `#${Number(e.seq)}`),
+              el("code", { style: "margin-right:6px;" }, e.type),
+              e.source ? el("span", { style: "margin-right:6px;" }, badge(e.source)) : null,
+              el("strong", { style: "margin-right:6px;" }, e.node),
+              e.detail,
+            ]),
+            el("div", { style: "display:flex;align-items:center;gap:8px;white-space:nowrap;" }, [badge(e.status), el("span", { style: "color:var(--muted);font-size:0.74rem;" }, fmtTime(e.timestamp))]),
+          ]))
+        : el("div", { className: "empty" }, "No append-only events recorded yet."));
     }
 
     function switchIncSub(sub) {
@@ -740,12 +1618,12 @@
 
       const s = ov.stats || {};
       const kpis = [
-        ["Platform Health", svcs.length ? `${Math.round((readyCount / svcs.length) * 100)}%` : "—", `${readyCount}/${svcs.length} ready`],
-        ["Active Incidents", s.active_incidents ?? 0, "open or recovering"],
-        ["Resolved Incidents", s.resolved_incidents ?? 0, "verified outcomes"],
-        ["Failed Incidents", s.failed_incidents ?? 0, "requires attention"],
-        ["Recovery Success", s.recovery_success_rate != null ? `${(s.recovery_success_rate * 100).toFixed(1)}%` : "—", `${s.total_recovery_attempts ?? 0} attempts`],
-        ["Avg Recovery Time", s.avg_recovery_seconds != null ? `${s.avg_recovery_seconds}s` : "—", "measured duration"],
+        ["Platform Health", svcs.length ? `${Math.round((readyCount / svcs.length) * 100)}%` : "N/A", `${readyCount}/${svcs.length} services ready`],
+        ["Incidents", s.total_incidents ?? 0, `${s.active_incidents ?? 0} active · ${s.resolved_incidents ?? 0} resolved · ${s.failed_incidents ?? 0} failed`],
+        ["Recovery Attempts", s.total_recovery_attempts ?? 0, `${s.successful_executions ?? 0} ok · ${s.failed_executions ?? 0} failed exec`],
+        ["App Verification", s.verified_passed ?? 0, `${s.verified_passed ?? 0} pass · ${s.verified_failed ?? 0} fail · ${s.verified_inconclusive ?? 0} inconc.`],
+        ["Success Rate", s.recovery_success_rate != null ? `${(s.recovery_success_rate * 100).toFixed(1)}%` : "N/A", "completed executions"],
+        ["Avg Recovery Time", s.avg_recovery_seconds != null ? `${s.avg_recovery_seconds}s` : "N/A", `window: ${ov.metric_window || "5m"}`],
       ];
       mount("kpi-grid", kpis.map(([l, v, sub]) => el("div", { className: "kpi" }, [
         el("div", { className: "label" }, l),
@@ -836,7 +1714,7 @@
     function renderServices() {
       const ov = STATE.overview; if (!ov) return;
       const svcs = ov.services || [];
-      mount("services-cards", svcs.map(svc => {
+      const svcCards = svcs.map(svc => {
         const m = svc.metrics || {};
         const deps = Object.entries(svc.dependencies || {}).map(([k, v]) => `${k}: ${typeof v === "object" ? (v.status || JSON.stringify(v)) : v}`).join(", ");
         return el("div", {
@@ -849,15 +1727,64 @@
           ]),
           el("div", { className: "svc-metrics" }, [
             el("div", {}, ["CPU", el("strong", {}, fmtNum(m.cpu_percent, 1, "%"))]),
-            el("div", {}, ["p95 Latency", el("strong", {}, m.p95_latency_seconds != null ? `${(Number(m.p95_latency_seconds) * 1000).toFixed(0)}ms` : "—")]),
-            el("div", {}, ["Errors", el("strong", {}, m.http_error_rate != null ? `${(Number(m.http_error_rate) * 100).toFixed(2)}%` : "—")]),
+            el("div", {}, ["p95 (5m)", el("strong", {}, m.p95_latency_seconds != null ? `${(Number(m.p95_latency_seconds) * 1000).toFixed(0)}ms` : "N/A")]),
+            el("div", {}, ["Errors (5m)", el("strong", {}, m.http_error_rate != null ? `${(Number(m.http_error_rate) * 100).toFixed(2)}%` : "N/A")]),
           ]),
           el("div", { style: "margin-top:10px;font-size:0.75rem;color:var(--muted);" }, deps ? `Dependencies: ${deps}` : "Dependencies: none reported"),
         ]);
-      }));
+      });
+      const wk = ov.worker;
+      if (wk) {
+        const hb = wk.heartbeats || {};
+        const wm = wk.metrics || {};
+        svcCards.push(el("div", {
+          className: `svc-card ${SELECTED_SERVICE === "background-job-worker" ? "selected" : ""}`,
+          style: "border-style:dashed;",
+          onClick: () => { SELECTED_SERVICE = "background-job-worker"; renderServices(); },
+        }, [
+          el("div", { className: "svc-head" }, [
+            el("div", {}, [el("div", { className: "svc-name" }, "Background Job Worker"), el("div", { className: "svc-id" }, "sub-component of background-job-service")]),
+            badge(wk.status),
+          ]),
+          el("div", { className: "svc-metrics" }, [
+            el("div", {}, ["Healthy Pods", el("strong", {}, String((hb.healthy_workers || []).length))]),
+            el("div", {}, ["Stale Pods", el("strong", {}, String((hb.stale_workers || []).length))]),
+            el("div", {}, ["Job Fail/s", el("strong", {}, fmtNum(wm.job_failure_rate, 4, "/s"))]),
+          ]),
+          el("div", { style: "margin-top:10px;font-size:0.75rem;color:var(--muted);" }, `CPU: ${fmtNum(wm.cpu_percent, 1, "%")} · Mem: ${fmtNum(wm.memory_rss_mb, 1, " MiB")}`),
+        ]));
+      }
+      mount("services-cards", svcCards);
 
       const panel = document.getElementById("service-detail");
       if (!SELECTED_SERVICE) { panel.classList.add("hidden"); return; }
+      if (SELECTED_SERVICE === "background-job-worker" && wk) {
+        panel.classList.remove("hidden");
+        const hb = wk.heartbeats || {};
+        const wm = wk.metrics || {};
+        const jobs = wk.jobs_by_status || {};
+        const wInc = STATE.incidents.filter(i => i.affected_service === "background-job-worker");
+        const wHist = STATE.history.filter(h => h.affected_service === "background-job-worker");
+        panel.replaceChildren(
+          el("div", { className: "card-head" }, [
+            el("h2", {}, "Background Job Worker — Sub-Component of Background Job Service"),
+            el("button", { className: "secondary small", onClick: () => { SELECTED_SERVICE = null; renderServices(); } }, "Close"),
+          ]),
+          el("div", { className: "kv-grid", style: "margin-bottom:14px;" }, [
+            el("div", { className: "kv" }, [el("small", {}, "Heartbeat Status"), badge(wk.status)]),
+            el("div", { className: "kv" }, [el("small", {}, "Healthy Workers"), (hb.healthy_workers || []).join(", ") || "N/A"]),
+            el("div", { className: "kv" }, [el("small", {}, "Stale Workers"), (hb.stale_workers || []).join(", ") || "None"]),
+            el("div", { className: "kv" }, [el("small", {}, "CPU"), fmtNum(wm.cpu_percent, 1, "%")]),
+            el("div", { className: "kv" }, [el("small", {}, "Memory RSS"), fmtNum(wm.memory_rss_mb, 1, " MiB")]),
+            el("div", { className: "kv" }, [el("small", {}, "Job Counts"), Object.keys(jobs).length ? Object.entries(jobs).map(([k, v]) => `${k}: ${v}`).join(" · ") : "N/A"]),
+          ]),
+          el("h2", { style: "margin-bottom:8px;" }, `Worker Incidents (${wInc.length}) & Recoveries (${wHist.length})`),
+          wInc.length
+            ? mkTable(["Incident", "Signal", "Status", "Detected"], wInc.slice(0, 6).map(i => el("tr", { style: "cursor:pointer", onClick: () => openIncidentJourney(i.id) }, [el("td", {}, `#${Number(i.id)}`), el("td", {}, i.failure_type), el("td", {}, badge(i.status)), el("td", {}, fmtTime(i.detected_at))])))
+            : el("div", { className: "empty" }, "No incidents for background-job-worker."),
+        );
+        return;
+      }
       const svc = svcs.find(s => s.service === SELECTED_SERVICE);
       if (!svc) { panel.classList.add("hidden"); return; }
       panel.classList.remove("hidden");
@@ -1013,16 +1940,21 @@
     function renderHistory() {
       const list = STATE.history;
       if (!list.length) { mount("inc-sub-history", el("div", { className: "empty" }, "No recovery executions recorded yet.")); return; }
-      mount("inc-sub-history", mkTable(["ID", "Service", "Action", "Target", "Outcome", "App Verify", "Details", "Started"], list.map(h => el("tr", { style: "cursor:pointer", onClick: () => openIncidentJourney(h.incident_id) }, [
-        el("td", {}, `#${Number(h.id)} (Inc #${Number(h.incident_id)})`),
-        el("td", {}, h.affected_service),
-        el("td", {}, `${h.action} (#${Number(h.attempt)})`),
-        el("td", {}, h.target || "—"),
-        el("td", {}, badge(h.outcome)),
-        el("td", {}, badge(h.verification_status || "n/a")),
-        el("td", {}, h.details || "—"),
-        el("td", {}, fmtTime(h.started_at)),
-      ]))));
+      mount("inc-sub-history", mkTable(["ID", "Service", "Action", "Target", "Exec Outcome", "App Verify", "Summary / Details", "Started"], list.map(h => {
+        const detailCell = (h.details && h.error_summary && h.details !== h.error_summary)
+          ? el("details", {}, [el("summary", { style: "cursor:pointer;color:#fca5a5;" }, h.error_summary), el("pre", { style: "margin-top:6px;max-height:180px;" }, h.details)])
+          : (h.error_summary || h.details || "N/A");
+        return el("tr", {}, [
+          el("td", { style: "cursor:pointer", onClick: () => openIncidentJourney(h.incident_id) }, `#${Number(h.id)} (Inc #${Number(h.incident_id)})`),
+          el("td", {}, h.affected_service),
+          el("td", {}, `${h.action} (#${Number(h.attempt)})`),
+          el("td", {}, h.target || "N/A"),
+          el("td", {}, badge(h.outcome)),
+          el("td", {}, badge(h.verification_status || "n/a")),
+          el("td", {}, detailCell),
+          el("td", {}, fmtTime(h.started_at)),
+        ]);
+      })));
     }
 
     function renderEscalations() {
@@ -1033,7 +1965,7 @@
         if (st === "unconfigured") return el("span", { className: "badge b-muted", title: e.notification_reference || "No tenant recipient configured" }, "unconfigured (not sent)");
         return badge(st);
       };
-      const table = mkTable(["ID", "Team", "Service", "Severity", "Status", "Assigned", "Notification", "Actions"], list.map(e => {
+      const table = mkTable(["ID", "Team", "Service", "Incident", "Escalation", "Open Reason", "Assigned", "Notification", "Actions"], list.map(e => {
         const btns = [el("button", { className: "secondary small", onClick: () => openEscalationDetail(e.id) }, "Inspect")];
         if (e.status === "open") btns.push(el("button", { className: "small", onClick: () => ackEsc(e.id) }, "Ack"));
         if (e.status !== "resolved") {
@@ -1045,8 +1977,9 @@
           el("td", {}, el("a", { href: "#", onClick: ev => { ev.preventDefault(); openIncidentJourney(e.incident_id); } }, `#${Number(e.id)} (Inc #${Number(e.incident_id)})`)),
           el("td", {}, e.team),
           el("td", {}, e.target_service),
-          el("td", {}, badge(e.severity)),
+          el("td", {}, badge(e.incident_status || "unknown")),
           el("td", {}, badge(e.status)),
+          el("td", { style: "max-width:240px;font-size:0.78rem;color:#cbd5e1;" }, e.open_reason || (e.summary && e.summary.reason) || "N/A"),
           el("td", {}, e.assigned_to || "—"),
           el("td", {}, notifBadge(e)),
           el("td", { style: "display:flex;gap:4px;flex-wrap:wrap;" }, btns),
@@ -1133,16 +2066,31 @@
       document.getElementById("pol-replicas").value = p.max_replicas ?? 5;
       document.getElementById("pol-pairs").value = (p.enabled_pairs || []).join(", ");
 
+      mount("pol-saved-summary", [
+        el("div", { className: "kv" }, [el("small", {}, "Saved Kill Switch"), badge(p.kill_switch ? "active" : "inactive")]),
+        el("div", { className: "kv" }, [el("small", {}, "Saved Cooldown"), `${p.cooldown_seconds ?? 60}s`]),
+        el("div", { className: "kv" }, [el("small", {}, "Saved Max Retries"), String(p.max_retries ?? 2)]),
+        el("div", { className: "kv" }, [el("small", {}, "Saved Max Replicas"), String(p.max_replicas ?? 5)]),
+      ]);
       const bounds = p.server_limits || {};
       const items = [
         ["Risk Policy", "Deterministic table keyed by (fault, action, target)"],
         ["Authorization", "Single-use, short-lived, evidence-fingerprint-bound"],
-        ["Cooldown Bounds", `${bounds.min_cooldown_seconds ?? 30}s – ${bounds.max_cooldown_seconds ?? 3600}s`],
-        ["Retry Hard Cap", `Max ${bounds.max_retries ?? 2} failed attempts per incident`],
-        ["Replica Hard Cap", `Max ${bounds.max_replicas ?? 5} replicas`],
-        ["Escalation Rule", "Unlisted, unsafe, or inconclusive cases escalate via Notification Service"],
+        ["Server Cooldown Bounds", `${bounds.min_cooldown_seconds ?? 30}s – ${bounds.max_cooldown_seconds ?? 3600}s`],
+        ["Server Retry Hard Cap", `Max ${bounds.max_retries ?? 2} failed attempts per incident`],
+        ["Server Replica Hard Cap", `Max ${bounds.max_replicas ?? 5} replicas`],
+        ["Last Updated By", p.updated_by || "default (unsaved)"],
       ];
       mount("pol-ref", items.map(([k, v]) => el("div", { className: "kv" }, [el("small", {}, k), v])));
+      const allowed = p.allowed_policy_pairs || [];
+      mount("pol-allowed-table", allowed.length
+        ? mkTable(["Fault", "Action", "Target", "Risk"], allowed.map(r => el("tr", {}, [
+            el("td", {}, el("code", {}, r.fault)),
+            el("td", {}, el("code", {}, r.action)),
+            el("td", {}, r.target),
+            el("td", {}, badge(r.risk_level)),
+          ])))
+        : el("div", { className: "empty" }, "No autonomous pairs allowed by server policy."));
     }
 
     function renderLabStatus() {
@@ -1195,9 +2143,10 @@
             enabled_pairs: pairs,
           }),
         });
-        msg.textContent = "Saved.";
+        msg.style.color = "#4ade80";
+        msg.textContent = "Policy saved and enforced.";
         await refreshAll();
-      } catch (e) { msg.textContent = "Error: " + e.message; }
+      } catch (e) { msg.style.color = "#f87171"; msg.textContent = "Rejected: " + e.message; }
     }
 
     async function triggerLab() {
@@ -1245,6 +2194,13 @@
       document.getElementById("app").classList.remove("hidden");
       refreshAll();
     }
+
+    document.addEventListener("keydown", ev => {
+      if (ev.key === "Escape" && ACTIVE_TAB === "story") {
+        STORY_HOVER_NODE = null;
+        applyStoryHoverClasses(null);
+      }
+    });
 
     if (TOKEN) initApp();
     else loadPublicHealth();

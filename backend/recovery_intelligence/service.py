@@ -14,6 +14,7 @@ from backend.observability.incidents import (
     RecoveryDecisionRecord,
     RecoveryHistory,
 )
+from backend.observability.story_events import emit_story_event
 from backend.recovery_coordinator.policies import PolicyConfig
 from backend.recovery_intelligence.anomaly import (
     RuleAnomalyDetector,
@@ -189,6 +190,7 @@ def recommend_for_incident(
             evidence.metrics,
             evidence.k8s_state,
             evidence.app_signals,
+            service_name=evidence.affected_service,
         )
         if ml_pred is not None and ml_pred.is_anomaly:
             chosen_pred = ml_pred
@@ -295,6 +297,47 @@ def recommend_for_incident(
                 db.rollback()
 
         db.refresh(record)
+        emit_story_event(
+            session_factory,
+            tenant_id=tenant_id,
+            incident_id=incident_id,
+            node=evidence.affected_service,
+            event_type="evidence",
+            status="collected",
+            source="system",
+            detail=f"Evidence collected for incident #{incident_id} ({evidence.failure_signal})",
+        )
+        if chosen_pred is not None:
+            emit_story_event(
+                session_factory,
+                tenant_id=tenant_id,
+                incident_id=incident_id,
+                node=evidence.affected_service,
+                event_type="detected",
+                status="anomaly" if chosen_pred.is_anomaly else "normal",
+                source=chosen_pred.detector_source,
+                detail=f"{chosen_pred.detector_source}: {chosen_pred.anomaly_type} (score={chosen_pred.score:.3f})",
+            )
+        emit_story_event(
+            session_factory,
+            tenant_id=tenant_id,
+            incident_id=incident_id,
+            node=recommendation.target_service,
+            event_type="diagnosis",
+            status=recommendation.recommended_action,
+            source=recommendation.recommender_source,
+            detail=f"{recommendation.diagnosed_root_cause} -> {recommendation.recommended_action} (confidence={recommendation.confidence:.2f})",
+        )
+        emit_story_event(
+            session_factory,
+            tenant_id=tenant_id,
+            incident_id=incident_id,
+            node=recommendation.target_service,
+            event_type="safety",
+            status="approved" if safety.approved_for_execution else "rejected",
+            source="system",
+            detail=("; ".join(safety.reasons) if safety.reasons else "Deterministic safety checks passed"),
+        )
         return record
     finally:
         db.close()
@@ -362,6 +405,16 @@ def approve_decision(
             tenant_id=(record.tenant_id or "default"),
         )
         db.refresh(record)
+        emit_story_event(
+            session_factory,
+            tenant_id=(record.tenant_id or "default"),
+            incident_id=record.incident_id,
+            node=record.target_service,
+            event_type="authorized",
+            status="approved",
+            source="operator",
+            detail=f"Human approved {record.recommended_action} by {actor} under {risk.policy_version}",
+        )
         return record, issued.raw_token
     finally:
         db.close()
@@ -426,6 +479,7 @@ def execute_approved_decision(
             evidence_fingerprint=record.evidence_fingerprint,
         )
         incident_id = record.incident_id
+        exec_tenant_id = incident.tenant_id if incident is not None and incident.tenant_id else (record.tenant_id or "default")
     finally:
         db.close()
 
@@ -468,6 +522,17 @@ def execute_approved_decision(
             "reasons": revalidation.reasons,
         }
 
+    emit_story_event(
+        session_factory,
+        tenant_id=exec_tenant_id,
+        incident_id=incident_id,
+        node=rec.target_service,
+        event_type="action_start",
+        status="in_progress",
+        source="system",
+        detail=f"Coordinator starting {rec.recommended_action} on {rec.target_service}",
+    )
+
     # Sole execution authority: RecoveryCoordinator (atomically consumes authorization token).
     coord_result = coordinator.process_incident(
         incident_id,
@@ -481,6 +546,16 @@ def execute_approved_decision(
 
     pod_ready = coord_result.get("outcome") == "success" and coord_result.get("verification_status") == "passed"
     coord_executed = "outcome" in coord_result
+    emit_story_event(
+        session_factory,
+        tenant_id=exec_tenant_id,
+        incident_id=incident_id,
+        node=rec.target_service,
+        event_type="action_end",
+        status=coord_result.get("outcome") or coord_result.get("status", "denied"),
+        source="system",
+        detail=f"Coordinator result for {rec.recommended_action}: {coord_result.get('outcome') or coord_result.get('status')}",
+    )
 
     if not coord_executed:
         db = session_factory()
@@ -549,7 +624,9 @@ def execute_approved_decision(
                 inc.status = "resolved"
                 inc.resolved_at = datetime.now(timezone.utc)
             record_circuit_breaker_outcome(db, rec.target_service, success=True)
+            v_type = "verification_pass"
         else:
+            v_type = "verification_inconclusive" if app_outcome.status == "inconclusive" else "verification_fail"
             # Never falsely resolve incident on failed or inconclusive verification.
             if latest_hist is not None and pod_ready:
                 latest_hist.outcome = "failed"
@@ -577,6 +654,17 @@ def execute_approved_decision(
         db.commit()
     finally:
         db.close()
+
+    emit_story_event(
+        session_factory,
+        tenant_id=tenant_id,
+        incident_id=incident_id,
+        node=rec.target_service,
+        event_type=v_type,
+        status=app_outcome.status,
+        source="system",
+        detail=app_outcome.summary,
+    )
 
     escalation_id = None
     if should_escalate:
@@ -717,8 +805,41 @@ def run_autonomous_recovery(
             attempted = _get_incident_failed_attempts(db, incident_id)
             inc = db.get(IncidentRecord, incident_id)
             tenant_id = inc.tenant_id if inc and inc.tenant_id else "default"
+            inc_status = inc.status if inc is not None else None
+            has_verified_pass = (
+                db.scalar(
+                    select(RecoveryDecisionRecord.id).where(
+                        RecoveryDecisionRecord.incident_id == incident_id,
+                        RecoveryDecisionRecord.outcome_verified.is_(True),
+                    )
+                )
+                is not None
+            )
+            in_flight = (
+                db.scalar(
+                    select(RecoveryHistory.id).where(
+                        RecoveryHistory.incident_id == incident_id,
+                        RecoveryHistory.outcome == "pending",
+                    )
+                )
+                is not None
+            )
         finally:
             db.close()
+
+        # Do not open an actionable human escalation for duplicate cooldown rejections
+        # when the incident is already recovering in-flight or resolved with verified recovery.
+        is_cooldown_reject = "cooldown active" in esc_reason.lower()
+        if is_cooldown_reject and (
+            (inc_status == "resolved" and has_verified_pass)
+            or (inc_status == "recovering" and in_flight)
+        ):
+            return {
+                "incident_id": incident_id,
+                "decision_id": decision.id,
+                "status": "skipped_duplicate_cooldown",
+                "reason": esc_reason,
+            }
 
         esc = create_escalation(
             incident_id=incident_id,
@@ -731,6 +852,16 @@ def run_autonomous_recovery(
             decision_id=decision.id,
             tenant_id=tenant_id,
             notify_fn=notify_fn,
+        )
+        emit_story_event(
+            session_factory,
+            tenant_id=tenant_id,
+            incident_id=incident_id,
+            node=decision.target_service,
+            event_type="escalated",
+            status="escalated",
+            source=decision.recommender_source,
+            detail=f"Escalation #{esc.id} created: {esc_reason}",
         )
         return {
             "incident_id": incident_id,
@@ -764,6 +895,16 @@ def run_autonomous_recovery(
             risk_level=risk.risk_level,
             authorized_by=f"autonomy:{risk.policy_version}",
             tenant_id=(r.tenant_id or "default"),
+        )
+        emit_story_event(
+            session_factory,
+            tenant_id=(r.tenant_id or "default"),
+            incident_id=r.incident_id,
+            node=r.target_service,
+            event_type="authorized",
+            status="approved",
+            source=r.recommender_source,
+            detail=f"Authorized {r.recommended_action} under risk policy {risk.policy_version} ({risk.risk_level})",
         )
     finally:
         db.close()

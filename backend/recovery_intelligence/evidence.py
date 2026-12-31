@@ -151,7 +151,7 @@ def _collect_prometheus_metrics(service: str, prom_url: str) -> dict[str, Any]:
     metrics: dict[str, Any] = {}
     queries = {
         "http_error_rate": (
-            f'sum(rate(http_errors_total{{service="{service}"}}[5m])) / '
+            f'(sum(rate(http_errors_total{{service="{service}"}}[5m])) or (0 * sum(rate(http_requests_total{{service="{service}"}}[5m])))) / '
             f'clamp_min(sum(rate(http_requests_total{{service="{service}"}}[5m])), 1e-9)'
         ),
         "p95_latency_seconds": (

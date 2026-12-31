@@ -801,3 +801,753 @@ def test_escalation_hitl_detail_investigate_remediate_and_audit(dashboard_client
     assert "investigation_updated" in events
     assert "resolved" in events
     assert any("Verified DB healthy" in (a["details"] or "") for a in final_det["audit_logs"])
+
+
+def test_dashboard_improvements_telemetry_worker_accounting_cooldown_and_policies(dashboard_client, db_session_factory):
+    client, secret = dashboard_client
+    from datetime import datetime, timezone
+    from sqlalchemy import select
+    from backend.auth_service.models import User
+    from backend.dashboard.router import _summarize_recovery_error
+    from backend.observability.incidents import (
+        EscalationRecord,
+        IncidentRecord,
+        RecoveryDecisionRecord,
+        RecoveryHistory,
+    )
+    from backend.recovery_intelligence.evidence import _collect_prometheus_metrics
+    from backend.recovery_intelligence.service import run_autonomous_recovery
+
+    # 1. Error summary preserves concise RBAC message
+    assert _summarize_recovery_error('(403) Reason: Forbidden deployments.apps "background-job-worker"') == "Kubernetes RBAC denied access (403)"
+
+    # 2. Consistent PromQL error-rate formula (0 only when requests exist, never fabricated)
+    import inspect
+    src = inspect.getsource(_collect_prometheus_metrics)
+    assert "0 * sum(rate(http_requests_total" in src
+
+    with db_session_factory() as db:
+        u = User(email="imp@example.com", hashed_password="x", tenant_id="tenant-imp")
+        db.add(u)
+        db.commit()
+        db.refresh(u)
+        uid = u.id
+
+        inc_ok = IncidentRecord(
+            tenant_id="tenant-imp",
+            failure_type="worker_or_process_crash",
+            severity="high",
+            affected_service="background-job-worker",
+            status="resolved",
+            detected_at=datetime.now(timezone.utc),
+            resolved_at=datetime.now(timezone.utc),
+        )
+        inc_fail = IncidentRecord(
+            tenant_id="tenant-imp",
+            failure_type="worker_or_process_crash",
+            severity="high",
+            affected_service="background-job-worker",
+            status="failed",
+            detected_at=datetime.now(timezone.utc),
+        )
+        db.add_all([inc_ok, inc_fail])
+        db.commit()
+        db.refresh(inc_ok)
+        db.refresh(inc_fail)
+
+        db.add_all([
+            RecoveryHistory(
+                incident_id=inc_ok.id,
+                recovery_action="restart_pod",
+                attempt_number=1,
+                outcome="success",
+                verification_status="passed",
+                details="ok",
+            ),
+            RecoveryHistory(
+                incident_id=inc_fail.id,
+                recovery_action="restart_pod",
+                attempt_number=1,
+                outcome="failed",
+                verification_status="failed",
+                details='(403) Reason: Forbidden deployments.apps "background-job-worker"',
+            ),
+            RecoveryDecisionRecord(
+                tenant_id="tenant-imp",
+                incident_id=inc_ok.id,
+                recommender_source="rule_based",
+                evidence_json="{}",
+                evidence_fingerprint="fp-ok",
+                diagnosed_root_cause="worker_or_process_crash",
+                recommended_action="restart_pod",
+                target_service="background-job-worker",
+                confidence=0.9,
+                reasoning="ok",
+                recommendation_fingerprint="rec-ok",
+                safety_approved=True,
+                approval_status="approved",
+                execution_status="success",
+                app_verification_status="passed",
+                outcome_verified=True,
+            ),
+        ])
+        db.commit()
+        inc_ok_id = inc_ok.id
+
+    headers = {"Authorization": f"Bearer {_make_token(secret, uid, 'imp@example.com', 'tenant-imp')}"}
+
+    # 3. Overview exposes worker sub-component separately and distinct recovery accounting
+    ov = client.get("/dashboard/api/overview", headers=headers)
+    assert ov.status_code == 200
+    body = ov.json()
+    assert len(body["services"]) == 6
+    assert body["worker"]["component"] == "background-job-worker"
+    assert body["worker"]["parent_service"] == "background-job-service"
+    assert body["metric_window"] == "5m"
+    assert body["stats"]["successful_executions"] == 1
+    assert body["stats"]["failed_executions"] == 1
+    assert body["stats"]["verified_passed"] == 1
+    assert body["stats"]["verified_failed"] == 1
+
+    # 4. Recovery History preserves full details and adds concise error_summary
+    hist = client.get("/dashboard/api/history", headers=headers).json()["history"]
+    rbac_row = next(h for h in hist if h["outcome"] == "failed")
+    assert rbac_row["error_summary"] == "Kubernetes RBAC denied access (403)"
+    assert "(403)" in rbac_row["details"]
+
+    # 5. Policies returns allowed_policy_pairs table and server_limits
+    pol = client.get("/dashboard/api/policies", headers=headers).json()
+    assert isinstance(pol["allowed_policy_pairs"], list)
+    assert "server_limits" in pol
+
+    # 6. Duplicate cooldown rejection on already resolved+verified incident does NOT escalate
+    from unittest.mock import patch
+    fake_dec = RecoveryDecisionRecord(
+        id=99999,
+        incident_id=inc_ok_id,
+        tenant_id="tenant-imp",
+        recommender_source="rule_based",
+        evidence_json="{}",
+        evidence_fingerprint="fp-dup",
+        diagnosed_root_cause="worker_or_process_crash",
+        recommended_action="restart_pod",
+        target_service="background-job-worker",
+        confidence=0.9,
+        reasoning="dup",
+        recommendation_fingerprint="rec-dup",
+        safety_approved=False,
+        safety_reasons_json='["Coordinator policy rejected: Cooldown active (50s remaining)"]',
+        approval_status="pending",
+    )
+    class _FakeCoord:
+        policy_config = type("C", (), {"cooldown_seconds": 60, "max_retries": 2})()
+        k8s_client = None
+    with patch("backend.recovery_intelligence.service.recommend_for_incident", return_value=fake_dec):
+        res = run_autonomous_recovery(
+            incident_id=inc_ok_id,
+            session_factory=db_session_factory,
+            coordinator=_FakeCoord(),
+        )
+    assert res["status"] == "skipped_duplicate_cooldown"
+    with db_session_factory() as db:
+        assert db.scalars(select(EscalationRecord).where(EscalationRecord.incident_id == inc_ok_id)).all() == []
+
+
+def test_api_gateway_http_500_simulation_generates_real_500_and_metrics(monkeypatch, dashboard_client, db_session_factory):
+    """api_gateway_http_500 must emit real HTTP 500 responses through the gateway proxy
+    and record http_errors_total metrics + measured_http_error_rate."""
+    from fastapi.testclient import TestClient
+    from sqlalchemy import select
+    from backend.api_gateway import main as gw_main
+    from backend.auth_service.models import User
+    from backend.failure_simulator import simulator as sim_mod
+    from backend.observability import metrics as obs_metrics
+    from backend.observability.incidents import AnomalyFinding, IncidentRecord
+
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("FAILURE_SIMULATION_ENABLED", "true")
+    monkeypatch.setattr(sim_mod, "_get_redis_client", lambda: None)
+    sim_mod.clear_all_simulations(session_factory=db_session_factory)
+
+    # 1. Verify gateway proxy itself returns real HTTP 500 and increments http_errors_total
+    sim_mod.start_simulation("api-gateway", "http_500", duration_seconds=15, session_factory=db_session_factory)
+    gw_client = TestClient(gw_main.app)
+    r500 = gw_client.get("/auth/health")
+    assert r500.status_code == 500
+    metrics_text = gw_client.get("/metrics").text
+    assert 'http_errors_total{method="GET",path="/{service}/{path:path}",service="api-gateway",status_code="500"}' in metrics_text
+
+    # 2. Verify Recovery Lab trigger probes gateway and detects real HTTP error rate
+    client, secret = dashboard_client
+    with db_session_factory() as db:
+        u = User(email="lab500@example.com", hashed_password="x", tenant_id="tenant-500")
+        db.add(u)
+        db.commit()
+        db.refresh(u)
+        uid = u.id
+    headers = {"Authorization": f"Bearer {_make_token(secret, uid, 'lab500@example.com', 'tenant-500')}"}
+
+    class _Proxy500Client:
+        def __init__(self, *a, **kw): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def get(self, url):
+            return gw_client.get("/auth/health")
+
+    monkeypatch.setattr(dashboard_router.httpx, "Client", _Proxy500Client)
+    res = client.post(
+        "/dashboard/api/lab/trigger",
+        headers=headers,
+        json={"scenario": "api_gateway_http_500", "duration_seconds": 15, "auto_recover": True},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["http_probe"]["http_5xx_count"] == 5
+    assert body["http_probe"]["measured_http_error_rate"] == 1.0
+    # Safety rules remain intact: api-gateway HTTP 500 is NOT autonomously restarted
+    assert body["recovery_pipeline"]["status"] == "escalated"
+
+    inc_id = body["simulation"]["incident_id"]
+    with db_session_factory() as db:
+        anoms = db.scalars(select(AnomalyFinding).where(AnomalyFinding.incident_id == inc_id)).all()
+    assert any(a.is_anomaly and a.anomaly_type == "high_http_error_rate" for a in anoms)
+    sim_mod.clear_all_simulations(session_factory=db_session_factory)
+
+
+def test_api_gateway_latency_simulation_generates_real_latency_and_detection(monkeypatch, dashboard_client, db_session_factory):
+    """api_gateway_latency must send real proxied requests experiencing simulated delay,
+    record measurable p95 latency, detect high_latency anomaly, and escalate safely."""
+    import time as _time
+    from fastapi.testclient import TestClient
+    from sqlalchemy import select
+    from backend.api_gateway import main as gw_main
+    from backend.auth_service.models import User
+    from backend.failure_simulator import simulator as sim_mod
+    from backend.observability.incidents import AnomalyFinding
+
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("FAILURE_SIMULATION_ENABLED", "true")
+    monkeypatch.setattr(sim_mod, "_get_redis_client", lambda: None)
+    sim_mod.clear_all_simulations(session_factory=db_session_factory)
+
+    gw_client = TestClient(gw_main.app)
+
+    # Mock upstream auth-service HTTP call so the only delay comes from forward_request's latency simulation
+    import httpx as _httpx
+
+    class _FastUpstreamResponse:
+        status_code = 200
+        headers = _httpx.Headers({"content-type": "application/json"})
+        content = b'{"status":"healthy"}'
+
+    async def _fast_request(*a, **kw):
+        return _FastUpstreamResponse()
+
+    monkeypatch.setattr(gw_main.app.state, "http_client", type("C", (), {"request": _fast_request})(), raising=False)
+
+    # Verify gateway proxy applies artificial delay (~1.1s here) and observes duration in metrics
+    sim_mod.start_simulation(
+        "api-gateway", "latency", duration_seconds=15, params={"latency_ms": 1100}, session_factory=db_session_factory
+    )
+    t0 = _time.perf_counter()
+    rlat = gw_client.get("/auth/health")
+    elapsed = _time.perf_counter() - t0
+    assert rlat.status_code == 200
+    assert elapsed >= 1.0
+    metrics_text = gw_client.get("/metrics").text
+    assert 'http_request_duration_seconds_bucket{le="2.5",method="GET",path="/{service}/{path:path}",service="api-gateway"}' in metrics_text
+
+    # Verify Recovery Lab trigger probes gateway, measures real p95 >= 1.0s, and flags high_latency
+    client, secret = dashboard_client
+    with db_session_factory() as db:
+        u = User(email="lablat@example.com", hashed_password="x", tenant_id="tenant-lat")
+        db.add(u)
+        db.commit()
+        db.refresh(u)
+        uid = u.id
+    headers = {"Authorization": f"Bearer {_make_token(secret, uid, 'lablat@example.com', 'tenant-lat')}"}
+
+    class _ProxyLatencyClient:
+        def __init__(self, *a, **kw): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def get(self, url):
+            return gw_client.get("/auth/health")
+
+    monkeypatch.setattr(dashboard_router.httpx, "Client", _ProxyLatencyClient)
+    res = client.post(
+        "/dashboard/api/lab/trigger",
+        headers=headers,
+        json={"scenario": "api_gateway_latency", "duration_seconds": 15, "auto_recover": True},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["http_probe"]["requests"] == 3
+    assert body["http_probe"]["measured_p95_latency_seconds"] >= 1.0
+    assert len(body["http_probe"]["latencies_ms"]) == 3
+    # Safety rules preserved: api-gateway high latency escalates, never restarts autonomously
+    assert body["recovery_pipeline"]["status"] == "escalated"
+
+    inc_id = body["simulation"]["incident_id"]
+    with db_session_factory() as db:
+        anoms = db.scalars(select(AnomalyFinding).where(AnomalyFinding.incident_id == inc_id)).all()
+    assert any(a.is_anomaly and a.anomaly_type == "high_latency" for a in anoms)
+    sim_mod.clear_all_simulations(session_factory=db_session_factory)
+
+
+def test_kafka_lag_simulation_creates_measurable_lag_and_detection(monkeypatch, dashboard_client, db_session_factory):
+    """kafka_lag must publish probe messages while consumption is interrupted, measure real
+    Kafka offset lag, pass it into detection to flag kafka_consumer_lag, and escalate safely."""
+    import sys
+    import types
+    from sqlalchemy import select
+    from backend.auth_service.models import User
+    from backend.failure_simulator import simulator as sim_mod
+    from backend.observability.incidents import AnomalyFinding
+
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("FAILURE_SIMULATION_ENABLED", "true")
+    monkeypatch.setattr(sim_mod, "_get_redis_client", lambda: None)
+    sim_mod.clear_all_simulations(session_factory=db_session_factory)
+
+    state = {"committed": 10, "end": 10, "sent": 0}
+
+    class _FakeTP:
+        def __init__(self, topic, partition):
+            self.topic = topic
+            self.partition = partition
+
+    class _FakeProducer:
+        def __init__(self, *a, **kw): pass
+        def send(self, topic, value):
+            state["sent"] += 1
+            state["end"] += 1
+        def flush(self, timeout=5): pass
+        def close(self): pass
+
+    class _FakeConsumer:
+        def __init__(self, *a, **kw): pass
+        def partitions_for_topic(self, topic):
+            return {0}
+        def end_offsets(self, tps):
+            return {tp: state["end"] for tp in tps}
+        def committed(self, tp):
+            return state["committed"]
+        def close(self): pass
+
+    fake_kafka = types.ModuleType("kafka")
+    fake_kafka.KafkaProducer = _FakeProducer
+    fake_kafka.KafkaConsumer = _FakeConsumer
+    fake_kafka.TopicPartition = _FakeTP
+    monkeypatch.setitem(sys.modules, "kafka", fake_kafka)
+
+    client, secret = dashboard_client
+    with db_session_factory() as db:
+        u = User(email="labkafka@example.com", hashed_password="x", tenant_id="tenant-kafka")
+        db.add(u)
+        db.commit()
+        db.refresh(u)
+        uid = u.id
+    headers = {"Authorization": f"Bearer {_make_token(secret, uid, 'labkafka@example.com', 'tenant-kafka')}"}
+
+    res = client.post(
+        "/dashboard/api/lab/trigger",
+        headers=headers,
+        json={"scenario": "kafka_lag", "duration_seconds": 15, "auto_recover": True},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["kafka_probe"]["published_messages"] == 120
+    assert body["kafka_probe"]["measured_kafka_consumer_lag"] == 120
+    # Safety rules preserved: kafka backlog escalates, never restarts autonomously
+    assert body["recovery_pipeline"]["status"] == "escalated"
+
+    inc_id = body["simulation"]["incident_id"]
+    with db_session_factory() as db:
+        anoms = db.scalars(select(AnomalyFinding).where(AnomalyFinding.incident_id == inc_id)).all()
+    assert any(a.is_anomaly and a.anomaly_type == "kafka_consumer_lag" for a in anoms)
+    sim_mod.clear_all_simulations(session_factory=db_session_factory)
+
+
+def test_postgres_failure_and_integration_429_simulations_detect_and_restore(monkeypatch, dashboard_client, db_session_factory):
+    """postgres_failure must detect database_connection_failure/saturation and escalate;
+    integration_rate_limit must emit real HTTP 429, detect external_api_failures/http_error_rate,
+    escalate safely, and restore cleanly."""
+    from fastapi.testclient import TestClient
+    from sqlalchemy import select
+    from backend.auth_service.models import User
+    from backend.failure_simulator import simulator as sim_mod
+    from backend.integration_service import main as int_main
+    from backend.observability.incidents import AnomalyFinding
+
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("FAILURE_SIMULATION_ENABLED", "true")
+    monkeypatch.setattr(sim_mod, "_get_redis_client", lambda: None)
+    sim_mod.clear_all_simulations(session_factory=db_session_factory)
+
+    client, secret = dashboard_client
+    with db_session_factory() as db:
+        u = User(email="lab3@example.com", hashed_password="x", tenant_id="tenant-lab3")
+        db.add(u)
+        db.commit()
+        db.refresh(u)
+        uid = u.id
+    headers = {"Authorization": f"Bearer {_make_token(secret, uid, 'lab3@example.com', 'tenant-lab3')}"}
+
+    # 1. postgres_failure: auth-service /health returns 503 during postgres simulation
+    class _Pg503Client:
+        def __init__(self, *a, **kw): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def get(self, url):
+            return type("R", (), {"status_code": 503})()
+
+    monkeypatch.setattr(dashboard_router.httpx, "Client", _Pg503Client)
+    r_pg = client.post(
+        "/dashboard/api/lab/trigger",
+        headers=headers,
+        json={"scenario": "postgres_failure", "duration_seconds": 15, "auto_recover": True},
+    )
+    assert r_pg.status_code == 200
+    pg_body = r_pg.json()
+    assert pg_body["postgres_probe"]["failure_count"] == 3
+    assert pg_body["postgres_probe"]["postgres_healthy"] is False
+    assert pg_body["recovery_pipeline"]["status"] == "escalated"
+    pg_inc_id = pg_body["simulation"]["incident_id"]
+    with db_session_factory() as db:
+        pg_anoms = db.scalars(select(AnomalyFinding).where(AnomalyFinding.incident_id == pg_inc_id)).all()
+    assert any(a.is_anomaly and a.anomaly_type in {"database_connection_failure", "database_saturation", "high_http_error_rate"} for a in pg_anoms)
+
+    # 2. integration_rate_limit: /simulation/probe emits real HTTP 429
+    int_client = TestClient(int_main.app)
+
+    class _Int429Client:
+        def __init__(self, *a, **kw): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def get(self, url):
+            return int_client.get("/simulation/probe")
+
+    monkeypatch.setattr(dashboard_router.httpx, "Client", _Int429Client)
+    r_int = client.post(
+        "/dashboard/api/lab/trigger",
+        headers=headers,
+        json={"scenario": "integration_rate_limit", "duration_seconds": 15, "auto_recover": True},
+    )
+    assert r_int.status_code == 200
+    int_body = r_int.json()
+    assert int_body["integration_probe"]["http_429_count"] == 5
+    assert int_body["integration_probe"]["measured_http_error_rate"] == 1.0
+    assert int_body["integration_probe"]["measured_external_api_failure_rate"] == 1.0
+    assert int_body["recovery_pipeline"]["status"] == "escalated"
+    int_inc_id = int_body["simulation"]["incident_id"]
+    with db_session_factory() as db:
+        int_anoms = db.scalars(select(AnomalyFinding).where(AnomalyFinding.incident_id == int_inc_id)).all()
+    assert any(a.is_anomaly and a.anomaly_type in {"external_api_failures", "high_http_error_rate"} for a in int_anoms)
+
+    # 3. Restore clears all simulations and probe returns 200 healthy again
+    r_rest = client.post("/dashboard/api/lab/restore", headers=headers)
+    assert r_rest.status_code == 200
+    assert r_rest.json()["status"] == "restored"
+    assert int_client.get("/simulation/probe").status_code == 200
+
+
+def test_live_system_story_api_and_ui(dashboard_client, db_session_factory):
+    from datetime import datetime, timedelta, timezone
+    from backend.auth_service.models import User
+    from backend.observability.incidents import (
+        AnomalyFinding,
+        IncidentRecord,
+        RecoveryDecisionRecord,
+        RecoveryHistory,
+    )
+
+    client, secret = dashboard_client
+    assert client.get("/dashboard/api/story").status_code == 401
+
+    html = client.get("/dashboard").text
+    assert "Live System Story" in html
+    assert "story-map" in html
+    assert "story-stages" in html
+
+    with db_session_factory() as db:
+        ua = User(email="story-a@example.com", hashed_password="x", tenant_id="tenant-sa")
+        ub = User(email="story-b@example.com", hashed_password="x", tenant_id="tenant-sb")
+        db.add_all([ua, ub])
+        db.commit()
+        db.refresh(ua)
+        db.refresh(ub)
+        ua_id, ub_id = ua.id, ub.id
+
+    h_a = {"Authorization": f"Bearer {_make_token(secret, ua_id, 'story-a@example.com', 'tenant-sa')}"}
+    h_b = {"Authorization": f"Bearer {_make_token(secret, ub_id, 'story-b@example.com', 'tenant-sb')}"}
+
+    # Empty tenant baseline is honestly healthy_baseline with empty events
+    base = client.get("/dashboard/api/story", headers=h_a)
+    assert base.status_code == 200
+    assert base.json()["stage"] == "healthy_baseline"
+    assert base.json()["events"] == []
+
+    # Seed verified resolved incident + linked history/decision/anomaly
+    t0 = datetime.now(timezone.utc) - timedelta(seconds=30)
+    with db_session_factory() as db:
+        inc = IncidentRecord(
+            tenant_id="tenant-sa",
+            failure_type="worker_or_process_crash",
+            severity="high",
+            affected_service="background-job-worker",
+            status="resolved",
+            detected_at=t0,
+            resolved_at=t0 + timedelta(seconds=25),
+        )
+        db.add(inc)
+        db.commit()
+        db.refresh(inc)
+        hist = RecoveryHistory(
+            incident_id=inc.id,
+            recovery_action="restart_pod",
+            attempt_number=1,
+            target_resource="pod/worker-1",
+            outcome="success",
+            verification_status="passed",
+            started_at=t0 + timedelta(seconds=8),
+            completed_at=t0 + timedelta(seconds=22),
+        )
+        db.add(hist)
+        db.commit()
+        db.refresh(hist)
+        db.add(
+            RecoveryDecisionRecord(
+                tenant_id="tenant-sa",
+                incident_id=inc.id,
+                recovery_history_id=hist.id,
+                recommender_source="rule_based",
+                evidence_json="{}",
+                evidence_fingerprint="fp-story",
+                diagnosed_root_cause="worker_or_process_crash",
+                recommended_action="restart_pod",
+                target_service="background-job-worker",
+                confidence=0.9,
+                reasoning="Degraded worker heartbeat with healthy sibling",
+                recommendation_fingerprint="rec-story",
+                safety_approved=True,
+                approval_status="approved",
+                execution_status="success",
+                app_verification_status="passed",
+                outcome_verified=True,
+            )
+        )
+        db.add(
+            AnomalyFinding(
+                tenant_id="tenant-sa",
+                incident_id=inc.id,
+                affected_service="background-job-worker",
+                detector_source="rule_baseline",
+                anomaly_score=0.75,
+                is_anomaly=True,
+                anomaly_type="worker_heartbeat_degraded",
+                metrics_json="{}",
+                detection_latency_ms=1.2,
+                detected_at=t0 + timedelta(seconds=3),
+            )
+        )
+        db.commit()
+        inc_id = inc.id
+
+    # Cross-tenant denied
+    assert client.get(f"/dashboard/api/story?incident_id={inc_id}", headers=h_b).status_code == 403
+
+    # Tenant owner receives full lifecycle story and sorted events
+    res = client.get(f"/dashboard/api/story?incident_id={inc_id}", headers=h_a)
+    assert res.status_code == 200
+    body = res.json()
+    assert body["stage"] == "verified_resolved"
+    assert body["decision"]["recommended_action"] == "restart_pod"
+    assert body["ml_finding"]["anomaly_type"] == "worker_heartbeat_degraded"
+    stages = [e["stage"] for e in body["events"]]
+    assert "detection" in stages and "recovery_execution" in stages and "outcome" in stages
+
+
+def test_story_topology_events_dict_shape_sanitization_and_fail_safe(dashboard_client, db_session_factory, monkeypatch):
+    from backend.auth_service.models import User
+    from backend.failure_simulator import simulator as sim_mod
+    from backend.observability.incidents import IncidentRecord
+    from backend.observability.story_events import emit_story_event, sanitize_event_detail
+
+    client, secret = dashboard_client
+
+    # 1. Auth required on topology, events, and stream
+    assert client.get("/dashboard/api/topology").status_code == 401
+    assert client.get("/dashboard/api/story/events").status_code == 401
+    assert client.get("/dashboard/api/story/stream").status_code == 401
+
+    # 2. UI uses Object.entries (never .map on active_simulations dict)
+    html = client.get("/dashboard").text
+    assert "Object.entries(d.active_simulations || {})" in html
+    assert "d.active_simulations || []).map" not in html
+    assert "REPLAY MODE" in html
+
+    # 3. Secret sanitization
+    cleaned = sanitize_event_detail("Authorization: Bearer abc.def.ghi api_key=supersecret")
+    assert "abc.def.ghi" not in cleaned
+    assert "supersecret" not in cleaned
+    assert "[REDACTED]" in cleaned
+
+    # 4. Event-writer failure is non-fatal (never raises)
+    def _boom():
+        raise RuntimeError("DB down")
+    assert emit_story_event(_boom, tenant_id="t", node="n", event_type="detected", detail="x") is None
+
+    with db_session_factory() as db:
+        ua = User(email="ev-a@example.com", hashed_password="x", tenant_id="tenant-ea")
+        ub = User(email="ev-b@example.com", hashed_password="x", tenant_id="tenant-eb")
+        db.add_all([ua, ub])
+        db.commit()
+        db.refresh(ua)
+        db.refresh(ub)
+        inc_a = IncidentRecord(
+            tenant_id="tenant-ea",
+            failure_type="worker_or_process_crash",
+            severity="high",
+            affected_service="background-job-worker",
+            status="open",
+        )
+        db.add(inc_a)
+        db.commit()
+        db.refresh(inc_a)
+        ua_id, ub_id, inc_a_id = ua.id, ub.id, inc_a.id
+
+    h_a = {"Authorization": f"Bearer {_make_token(secret, ua_id, 'ev-a@example.com', 'tenant-ea')}"}
+    h_b = {"Authorization": f"Bearer {_make_token(secret, ub_id, 'ev-b@example.com', 'tenant-eb')}"}
+
+    # 5. Topology contains all required nodes & directed protocol edges (with Kafka topics)
+    topo = client.get("/dashboard/api/topology", headers=h_a)
+    assert topo.status_code == 200
+    t_body = topo.json()
+    node_ids = {n["id"] for n in t_body["nodes"]}
+    for required in {
+        "api-gateway", "auth-service", "project-task-service",
+        "background-job-service", "background-job-worker", "background-job-scheduler",
+        "notification-service", "integration-service", "postgres", "redis", "kafka",
+    }:
+        assert required in node_ids
+    protos = {e["protocol"] for e in t_body["edges"]}
+    assert {"http", "sql", "redis", "kafka"} <= protos
+    assert any(e.get("topic") == "background-jobs" for e in t_body["edges"])
+    assert any(e.get("topic") == "notification-events" for e in t_body["edges"])
+
+    # 6. active_simulations dict returned properly (not crashing story endpoint)
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("FAILURE_SIMULATION_ENABLED", "true")
+    monkeypatch.setattr(sim_mod, "_get_redis_client", lambda: None)
+    monkeypatch.setattr(sim_mod, "list_active_simulations", lambda: {"postgres": {"target_service": "postgres", "failure_type": "connection_failure"}})
+    st = client.get(f"/dashboard/api/story?incident_id={inc_a_id}", headers=h_a)
+    assert st.status_code == 200
+    assert isinstance(st.json()["active_simulations"], dict)
+    assert st.json()["dependencies"]["postgres"] == "failed"
+    assert st.json()["stage"] != "verified_resolved"
+
+    # 7. Append-only event ordering, after_seq resume, and tenant isolation
+    s1 = emit_story_event(db_session_factory, tenant_id="tenant-ea", incident_id=inc_a_id, node="background-job-worker", event_type="injected", status="injected", source="operator", detail="sim started")
+    s2 = emit_story_event(db_session_factory, tenant_id="tenant-ea", incident_id=inc_a_id, node="background-job-worker", event_type="detected", status="anomaly", source="rule_baseline", detail="heartbeat degraded")
+    assert s1 is not None and s2 is not None and s2 > s1
+
+    ev_all = client.get(f"/dashboard/api/story/events?incident_id={inc_a_id}", headers=h_a).json()
+    assert [e["seq"] for e in ev_all["events"]] == [s1, s2]
+    ev_resume = client.get(f"/dashboard/api/story/events?after_seq={s1}&incident_id={inc_a_id}", headers=h_a).json()
+    assert [e["seq"] for e in ev_resume["events"]] == [s2]
+    assert client.get(f"/dashboard/api/story/events?incident_id={inc_a_id}", headers=h_b).status_code == 403
+
+
+def test_story_stage_rail_map_contrast_and_unified_node_status(dashboard_client, db_session_factory):
+    """Regression tests for the 3 Live System Story bugs:
+    1. Stage rail derived from stored event history, stale-response guard, blocked/failed/escalated/disconnected.
+    2. Map nodes/edges clearly visible by default; dim only on hover/focus then restore.
+    3. Single computeStoryNodeStatus() with failed > degraded > recovering > healthy > unknown and no green before verification."""
+    from datetime import datetime, timezone
+    from backend.auth_service.models import User
+    from backend.observability.incidents import IncidentRecord, RecoveryDecisionRecord
+
+    client, secret = dashboard_client
+    html = client.get("/dashboard").text
+
+    # 1. Stage rail + stale response guard + disconnected state
+    assert "function deriveStoryStageRail(" in html
+    assert "STORY_REQ_ID" in html
+    assert "DISCONNECTED" in html
+    assert "BLOCKED" in html
+    assert "resetStoryState()" in html
+
+    # 2. Clear default map contrast + hover-only CSS dim toggle (never stuck on click/focus) + Escape reset
+    assert 'line.setAttribute("stroke", impacted ? "#ef4444" : (atRisk ? "#f59e0b" : "#2dd4bf"))' in html
+    assert "function applyStoryHoverClasses(" in html
+    assert 'g.addEventListener("focus"' not in html
+    assert 'ev.key === "Escape"' in html
+    assert "fault removed, not self-healed" in html
+    assert "const impacted = calleeBad && callerBad;" in html
+
+    # 3. Single unified node status function with precedence & no green before verification
+    assert "function computeStoryNodeStatus(" in html
+    assert "const rank = { unknown: 0, healthy: 1, at_risk: 2, recovering: 3, degraded: 4, failed: 5 };" in html
+
+    # 4. Incident #90 regression: api-gateway must NOT inherit worker_heartbeat_degraded signal
+    from backend.recovery_intelligence.anomaly import RuleAnomalyDetector
+    gw_pred = RuleAnomalyDetector().predict(
+        metrics={"http_error_rate": 0.0},
+        k8s_state={"replicas": 1, "ready_replicas": 1},
+        app_signals={"worker_heartbeats": {"status": "degraded", "healthy_workers": ["w1", "w2"], "stale_workers": ["w3"]}},
+        service_name="api-gateway",
+    )
+    assert gw_pred.anomaly_type != "worker_heartbeat_degraded"
+    assert gw_pred.is_anomaly is False
+
+    wk_pred = RuleAnomalyDetector().predict(
+        metrics={},
+        k8s_state={"replicas": 2, "ready_replicas": 2},
+        app_signals={"worker_heartbeats": {"status": "degraded", "healthy_workers": ["w1"], "stale_workers": ["w2"]}},
+        service_name="background-job-worker",
+    )
+    assert wk_pred.is_anomaly is True
+    assert wk_pred.anomaly_type == "worker_heartbeat_degraded"
+
+    # Backend must NOT report verified_resolved without verified recovery
+    with db_session_factory() as db:
+        u = User(email="unver@example.com", hashed_password="x", tenant_id="tenant-uv")
+        db.add(u)
+        db.commit()
+        db.refresh(u)
+        inc_blocked = IncidentRecord(
+            tenant_id="tenant-uv",
+            failure_type="database_saturation",
+            severity="high",
+            affected_service="postgres",
+            status="open",
+            detected_at=datetime.now(timezone.utc),
+        )
+        db.add(inc_blocked)
+        db.commit()
+        db.refresh(inc_blocked)
+        db.add(
+            RecoveryDecisionRecord(
+                tenant_id="tenant-uv",
+                incident_id=inc_blocked.id,
+                recommender_source="llm",
+                evidence_json="{}",
+                evidence_fingerprint="fp-blk",
+                diagnosed_root_cause="database_saturation",
+                recommended_action="unknown",
+                target_service="postgres",
+                confidence=0.2,
+                reasoning="insufficient",
+                recommendation_fingerprint="rec-blk",
+                safety_approved=False,
+                approval_status="pending",
+            )
+        )
+        db.commit()
+        uid, inc_id = u.id, inc_blocked.id
+
+    h = {"Authorization": f"Bearer {_make_token(secret, uid, 'unver@example.com', 'tenant-uv')}"}
+    st = client.get(f"/dashboard/api/story?incident_id={inc_id}", headers=h)
+    assert st.status_code == 200
+    assert st.json()["stage"] == "blocked"

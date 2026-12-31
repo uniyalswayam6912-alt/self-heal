@@ -8,8 +8,8 @@ from typing import Any
 
 import httpx
 import jwt
-from fastapi import APIRouter, Depends, Header, HTTPException, status
-from fastapi.responses import HTMLResponse
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
@@ -40,6 +40,8 @@ from backend.recovery_intelligence.service import (
     approve_decision,
     execute_approved_decision,
 )
+
+from backend.observability.story_events import emit_story_event, list_story_events
 
 logger = logging.getLogger("api-gateway.dashboard")
 
@@ -249,7 +251,7 @@ def get_monitoring(
         "memory_rss_mb": "selfheal_process_memory_rss_bytes / (1024 * 1024)",
         "p50_latency_ms": 'histogram_quantile(0.50, sum by (le, service) (rate(http_request_duration_seconds_bucket[5m]))) * 1000',
         "p95_latency_ms": 'histogram_quantile(0.95, sum by (le, service) (rate(http_request_duration_seconds_bucket[5m]))) * 1000',
-        "error_rate_pct": '(sum by (service) (rate(http_errors_total[5m])) / clamp_min(sum by (service) (rate(http_requests_total[5m])), 1e-9)) * 100',
+        "error_rate_pct": '((sum by (service) (rate(http_errors_total[5m])) or (0 * sum by (service) (rate(http_requests_total[5m])))) / clamp_min(sum by (service) (rate(http_requests_total[5m])), 1e-9)) * 100',
         "kafka_lag": "sum by (service) (kafka_consumer_lag)",
         "job_failures_rate": 'sum by (job_type) (rate(background_jobs_total{status="failed"}[5m]))',
         "job_throughput_rate": 'sum by (job_type) (rate(background_jobs_total{status="completed"}[5m]))',
@@ -304,10 +306,30 @@ def get_monitoring(
     return {
         "range": range_key,
         "step": step,
+        "metric_window": "5m",
         "prometheus_available": prom_ok,
         "series": series,
         "alerts": alerts,
     }
+
+
+def _summarize_recovery_error(details: str | None) -> str:
+    if not details:
+        return ""
+    text = details.strip()
+    low = text.lower()
+    if "(403)" in low or ("forbidden" in low and ("deployments" in low or "pods" in low or "rbac" in low)):
+        return "Kubernetes RBAC denied access (403)"
+    if "circuit breaker open" in low:
+        return "Circuit breaker open"
+    if "cooldown active" in low:
+        return "Coordinator cooldown active"
+    if "do not match any kubernetes pod" in low:
+        return "Worker pod identity mismatch"
+    if "canary_job_not_completed" in low:
+        return "Canary job did not complete"
+    first = text.splitlines()[0].strip()
+    return first[:90] + ("…" if len(first) > 90 else "")
 
 
 @router.get("/api/overview")
@@ -375,16 +397,46 @@ def get_overview(user: DashboardUser = Depends(get_dashboard_user)):
         det_latencies = [a.detection_latency_ms for a in anomalies if a.detection_latency_ms is not None]
         median_detection_ms = round(statistics.median(det_latencies), 3) if det_latencies else None
 
+        verified_passed = sum(1 for h in histories if h.verification_status == "passed")
+        verified_failed = sum(1 for h in histories if h.verification_status == "failed")
+        verified_inconclusive = sum(1 for h in histories if h.verification_status == "inconclusive")
+
+        from backend.observability.health import check_worker_heartbeats
+        from sqlalchemy import text as _sql_text
+
+        worker_hb = check_worker_heartbeats("background-job-worker")
+        worker_metrics = _collect_prometheus_metrics("background-job-worker", prom_url)
+        jobs_by_status: dict[str, int] | None = None
+        try:
+            rows = db.execute(_sql_text("SELECT status, count(*) FROM jobs GROUP BY status")).all()
+            jobs_by_status = {str(st): int(cnt) for st, cnt in rows}
+        except Exception:
+            jobs_by_status = None
+
         return {
             "tenant_id": user.tenant_id,
+            "metric_window": "5m",
             "services": services,
+            "worker": {
+                "component": "background-job-worker",
+                "parent_service": "background-job-service",
+                "status": worker_hb.get("status", "unknown"),
+                "heartbeats": worker_hb,
+                "metrics": worker_metrics,
+                "jobs_by_status": jobs_by_status,
+            },
             "stats": {
                 "total_incidents": total_inc,
                 "active_incidents": active_inc,
                 "resolved_incidents": resolved_inc,
                 "failed_incidents": failed_inc,
-                "open_escalations": sum(1 for e in escalations if e.status in {"open", "acknowledged"}),
+                "open_escalations": sum(1 for e in escalations if e.status in {"open", "acknowledged", "investigating"}),
                 "total_recovery_attempts": len(histories),
+                "successful_executions": len(success_hist),
+                "failed_executions": len([h for h in completed_hist if h.outcome == "failed"]),
+                "verified_passed": verified_passed,
+                "verified_failed": verified_failed,
+                "verified_inconclusive": verified_inconclusive,
                 "recovery_success_rate": success_rate,
                 "avg_recovery_seconds": avg_recovery_sec,
                 "median_detection_ms": median_detection_ms,
@@ -622,14 +674,18 @@ def list_dashboard_escalations(user: DashboardUser = Depends(get_dashboard_user)
                 )
                 .order_by(EscalationAuditLog.id.asc())
             ).all()
+            inc_row = db.get(IncidentRecord, e.incident_id)
+            parsed_sum = json.loads(e.summary_json or "{}")
             out.append({
                 "id": e.id,
                 "incident_id": e.incident_id,
+                "incident_status": inc_row.status if inc_row else "unknown",
                 "decision_id": e.decision_id,
                 "severity": e.severity,
                 "team": e.team,
                 "target_service": e.target_service,
                 "status": e.status,
+                "open_reason": parsed_sum.get("reason", ""),
                 "assigned_to": e.assigned_to,
                 "acknowledged_by": e.acknowledged_by,
                 "acknowledged_at": e.acknowledged_at,
@@ -639,7 +695,7 @@ def list_dashboard_escalations(user: DashboardUser = Depends(get_dashboard_user)
                 "notification_status": e.notification_status,
                 "notification_reference": e.notification_reference,
                 "notification_retry_count": e.notification_retry_count,
-                "summary": json.loads(e.summary_json or "{}"),
+                "summary": parsed_sum,
                 "created_at": e.created_at,
                 "updated_at": e.updated_at,
                 "audit_logs": [
@@ -752,6 +808,7 @@ def get_dashboard_escalation_detail(escalation_id: int, user: DashboardUser = De
                     "target": h.target_resource,
                     "outcome": h.outcome,
                     "verification_status": h.verification_status,
+                    "error_summary": _summarize_recovery_error(h.details) if h.outcome == "failed" else (h.details or ""),
                     "details": h.details,
                     "started_at": h.started_at,
                     "completed_at": h.completed_at,
@@ -927,6 +984,17 @@ def get_dashboard_policies(user: DashboardUser = Depends(get_dashboard_user)):
     db = sf()
     try:
         row = db.scalar(select(AutonomyPolicyRecord).where(AutonomyPolicyRecord.tenant_id == user.tenant_id))
+        allowed_pairs = [
+            {"fault": f, "action": a, "target": t, "risk_level": str(v)}
+            for (f, a, t), v in sorted(RISK_POLICY_TABLE.items())
+            if f not in ALWAYS_ESCALATE_FAULTS
+        ]
+        server_limits = {
+            "min_cooldown_seconds": SERVER_MIN_COOLDOWN_SECONDS,
+            "max_cooldown_seconds": SERVER_MAX_COOLDOWN_SECONDS,
+            "max_retries": SERVER_MAX_RETRIES,
+            "max_replicas": SERVER_MAX_REPLICAS,
+        }
         if row is None:
             return {
                 "tenant_id": user.tenant_id,
@@ -936,12 +1004,8 @@ def get_dashboard_policies(user: DashboardUser = Depends(get_dashboard_user)):
                 "max_retries": 2,
                 "max_replicas": 5,
                 "kill_switch": False,
-                "server_limits": {
-                    "min_cooldown_seconds": SERVER_MIN_COOLDOWN_SECONDS,
-                    "max_cooldown_seconds": SERVER_MAX_COOLDOWN_SECONDS,
-                    "max_retries": SERVER_MAX_RETRIES,
-                    "max_replicas": SERVER_MAX_REPLICAS,
-                },
+                "allowed_policy_pairs": allowed_pairs,
+                "server_limits": server_limits,
             }
         return {
             "tenant_id": row.tenant_id,
@@ -952,12 +1016,8 @@ def get_dashboard_policies(user: DashboardUser = Depends(get_dashboard_user)):
             "max_replicas": row.max_replicas,
             "kill_switch": row.kill_switch,
             "updated_by": row.updated_by,
-            "server_limits": {
-                "min_cooldown_seconds": SERVER_MIN_COOLDOWN_SECONDS,
-                "max_cooldown_seconds": SERVER_MAX_COOLDOWN_SECONDS,
-                "max_retries": SERVER_MAX_RETRIES,
-                "max_replicas": SERVER_MAX_REPLICAS,
-            },
+            "allowed_policy_pairs": allowed_pairs,
+            "server_limits": server_limits,
         }
     finally:
         db.close()
@@ -1051,6 +1111,7 @@ def list_recovery_history(user: DashboardUser = Depends(get_dashboard_user)):
                     "target": h.target_resource,
                     "outcome": h.outcome,
                     "verification_status": h.verification_status,
+                    "error_summary": _summarize_recovery_error(h.details) if h.outcome == "failed" else (h.details or ""),
                     "details": h.details,
                     "started_at": h.started_at,
                     "completed_at": h.completed_at,
@@ -1125,6 +1186,169 @@ def trigger_lab_scenario(
     if body.scenario == "worker_crash" and sim_params.get("target_pod"):
         expire_worker_heartbeat("background-job-worker", instance_id=sim_params["target_pod"])
 
+    # For api_gateway_http_500, send real HTTP requests through the gateway proxy so
+    # forward_request() emits actual HTTP 500 responses and MetricsMiddleware records them.
+    probe_results: dict[str, Any] | None = None
+    real_metrics_override: dict[str, Any] | None = None
+    real_app_signals_override: dict[str, Any] | None = None
+    if body.scenario == "api_gateway_http_500":
+        probe_url = os.getenv("API_GATEWAY_URL", "http://127.0.0.1:8000").rstrip("/") + "/auth/health"
+        statuses: list[int] = []
+        with httpx.Client(timeout=3.0) as client:
+            for _ in range(5):
+                try:
+                    resp = client.get(probe_url)
+                    statuses.append(resp.status_code)
+                except Exception:
+                    statuses.append(0)
+        err_500_count = sum(1 for s in statuses if s >= 500)
+        measured_rate = round(err_500_count / len(statuses), 4) if statuses else 0.0
+        probe_results = {
+            "url": probe_url,
+            "requests": len(statuses),
+            "http_5xx_count": err_500_count,
+            "statuses": statuses,
+            "measured_http_error_rate": measured_rate,
+        }
+        if err_500_count > 0:
+            real_metrics_override = {"http_error_rate": measured_rate}
+    elif body.scenario == "api_gateway_latency":
+        import time as _time
+
+        probe_url = os.getenv("API_GATEWAY_URL", "http://127.0.0.1:8000").rstrip("/") + "/auth/health"
+        statuses = []
+        latencies_sec: list[float] = []
+        with httpx.Client(timeout=5.0) as client:
+            for _ in range(3):
+                t0 = _time.perf_counter()
+                try:
+                    resp = client.get(probe_url)
+                    statuses.append(resp.status_code)
+                    latencies_sec.append(_time.perf_counter() - t0)
+                except Exception:
+                    statuses.append(0)
+                    latencies_sec.append(_time.perf_counter() - t0)
+        sorted_lat = sorted(latencies_sec)
+        p95_idx = max(0, min(len(sorted_lat) - 1, int(round(0.95 * (len(sorted_lat) - 1)))))
+        measured_p95 = round(sorted_lat[p95_idx], 4) if sorted_lat else 0.0
+        probe_results = {
+            "url": probe_url,
+            "requests": len(statuses),
+            "statuses": statuses,
+            "latencies_ms": [round(x * 1000.0, 1) for x in latencies_sec],
+            "measured_p95_latency_seconds": measured_p95,
+        }
+        if sorted_lat:
+            real_metrics_override = {"p95_latency_seconds": measured_p95}
+    elif body.scenario == "kafka_lag":
+        import time as _time
+
+        bootstrap = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
+        topic = "background-jobs"
+        group_id = "background-job-workers"
+        probe_count = 120
+        published = 0
+        measured_lag: int | None = None
+        probe_error: str | None = None
+        # Wait past worker consumer.poll(timeout_ms=2000) so workers enter the paused
+        # branch before probe messages are produced.
+        _time.sleep(2.5)
+        try:
+            from kafka import KafkaConsumer, KafkaProducer, TopicPartition
+
+            producer = KafkaProducer(
+                bootstrap_servers=bootstrap,
+                value_serializer=lambda v: json.dumps(v).encode("utf-8"),
+                request_timeout_ms=5000,
+            )
+            try:
+                for i in range(probe_count):
+                    producer.send(topic, {"event_type": "self_heal_lag_probe", "probe": True, "seq": i})
+                    published += 1
+                producer.flush(timeout=5)
+            finally:
+                producer.close()
+
+            consumer = KafkaConsumer(
+                bootstrap_servers=bootstrap,
+                group_id=group_id,
+                enable_auto_commit=False,
+                request_timeout_ms=5000,
+            )
+            try:
+                parts = consumer.partitions_for_topic(topic) or set()
+                tps = [TopicPartition(topic, p) for p in sorted(parts)]
+                if tps:
+                    end_offsets = consumer.end_offsets(tps)
+                    total_lag = 0
+                    for tp in tps:
+                        committed = consumer.committed(tp)
+                        total_lag += max(0, int(end_offsets.get(tp, 0)) - int(committed if committed is not None else 0))
+                    measured_lag = total_lag
+            finally:
+                consumer.close()
+        except Exception as exc:
+            probe_error = f"{type(exc).__name__}: {exc}"
+
+        probe_results = {
+            "topic": topic,
+            "group_id": group_id,
+            "published_messages": published,
+            "measured_kafka_consumer_lag": measured_lag,
+        }
+        if probe_error:
+            probe_results["error"] = probe_error
+        if measured_lag is not None:
+            real_metrics_override = {"kafka_consumer_lag": float(measured_lag)}
+    elif body.scenario == "postgres_failure":
+        probe_url = os.getenv("AUTH_SERVICE_URL", "http://auth-service:8000").rstrip("/") + "/health"
+        statuses = []
+        with httpx.Client(timeout=3.0) as client:
+            for _ in range(3):
+                try:
+                    resp = client.get(probe_url)
+                    statuses.append(resp.status_code)
+                except Exception:
+                    statuses.append(0)
+        fail_count = sum(1 for s in statuses if s >= 500 or s == 0)
+        measured_rate = round(fail_count / len(statuses), 4) if statuses else 0.0
+        probe_results = {
+            "url": probe_url,
+            "requests": len(statuses),
+            "failure_count": fail_count,
+            "statuses": statuses,
+            "measured_http_error_rate": measured_rate,
+            "postgres_healthy": fail_count == 0,
+        }
+        if fail_count > 0:
+            real_metrics_override = {"http_error_rate": measured_rate}
+            real_app_signals_override = {"postgres_healthy": False, "db_connections_pct": 100.0}
+    elif body.scenario == "integration_rate_limit":
+        probe_url = os.getenv("INTEGRATION_SERVICE_URL", "http://integration-service:8000").rstrip("/") + "/simulation/probe"
+        statuses = []
+        with httpx.Client(timeout=3.0) as client:
+            for _ in range(5):
+                try:
+                    resp = client.get(probe_url)
+                    statuses.append(resp.status_code)
+                except Exception:
+                    statuses.append(0)
+        rl_count = sum(1 for s in statuses if s == 429 or s >= 500)
+        measured_rate = round(rl_count / len(statuses), 4) if statuses else 0.0
+        probe_results = {
+            "url": probe_url,
+            "requests": len(statuses),
+            "http_429_count": sum(1 for s in statuses if s == 429),
+            "statuses": statuses,
+            "measured_http_error_rate": measured_rate,
+            "measured_external_api_failure_rate": measured_rate,
+        }
+        if rl_count > 0:
+            real_metrics_override = {
+                "http_error_rate": measured_rate,
+                "external_api_failure_rate": measured_rate,
+            }
+
     inc_id = sim_state.get("incident_id")
     if inc_id is not None:
         db = sf()
@@ -1136,6 +1360,16 @@ def trigger_lab_scenario(
                 db.commit()
         finally:
             db.close()
+    emit_story_event(
+        sf,
+        tenant_id=user.tenant_id,
+        incident_id=inc_id,
+        node=target_service,
+        event_type="injected",
+        status="injected",
+        source="operator",
+        detail=f"Simulation injected: {body.scenario} ({sim_failure_type}) for {body.duration_seconds}s",
+    )
 
     logger.warning(
         "Recovery Lab triggered by %s (tenant=%s scenario=%s incident_id=%s)",
@@ -1152,6 +1386,8 @@ def trigger_lab_scenario(
             incident_id=inc_id,
             session_factory=sf,
             coordinator=coord,
+            metrics_override=real_metrics_override,
+            app_signals_override=real_app_signals_override,
         )
     elif inc_id is not None:
         dec = recommend_for_incident(
@@ -1159,6 +1395,8 @@ def trigger_lab_scenario(
             session_factory=sf,
             k8s_client=coord.k8s_client,
             policy_config=coord.policy_config,
+            metrics_override=real_metrics_override,
+            app_signals_override=real_app_signals_override,
         )
         outcome = {
             "incident_id": inc_id,
@@ -1170,12 +1408,20 @@ def trigger_lab_scenario(
     else:
         outcome = {"status": "simulation_started"}
 
-    return {
+    result: dict[str, Any] = {
         "scenario": body.scenario,
         "simulation": sim_state,
         "worker_heartbeats": check_worker_heartbeats("background-job-worker"),
         "recovery_pipeline": outcome,
     }
+    if probe_results is not None:
+        probe_key = {
+            "kafka_lag": "kafka_probe",
+            "postgres_failure": "postgres_probe",
+            "integration_rate_limit": "integration_probe",
+        }.get(body.scenario, "http_probe")
+        result[probe_key] = probe_results
+    return result
 
 
 @router.post("/api/lab/restore")
@@ -1189,5 +1435,452 @@ def restore_lab_environment(user: DashboardUser = Depends(get_dashboard_user)):
 
     sf = _get_session_factory()
     stopped = clear_all_simulations(session_factory=sf)
+    emit_story_event(
+        sf,
+        tenant_id=user.tenant_id,
+        node="platform",
+        event_type="restored",
+        status="restored",
+        source="operator",
+        detail=f"Environment restored ({len(stopped)} active simulation(s) stopped; restore != verified recovery)",
+    )
     logger.info("Recovery Lab restored by %s (tenant=%s stopped=%s)", user.email, user.tenant_id, len(stopped))
     return {"status": "restored", "stopped_simulations": stopped}
+
+
+_TOPOLOGY_NODES: list[dict[str, Any]] = [
+    {"id": "api-gateway", "label": "API Gateway", "kind": "service", "x": 115, "y": 185},
+    {"id": "auth-service", "label": "Auth Service", "kind": "service", "x": 355, "y": 60},
+    {"id": "project-task-service", "label": "Project & Task", "kind": "service", "x": 355, "y": 140},
+    {"id": "background-job-service", "label": "Background Jobs", "kind": "service", "x": 355, "y": 230},
+    {"id": "background-job-worker", "label": "Job Worker (x2)", "kind": "subcomponent", "parent": "background-job-service", "x": 575, "y": 205},
+    {"id": "background-job-scheduler", "label": "Job Scheduler", "kind": "subcomponent", "parent": "background-job-service", "x": 575, "y": 270},
+    {"id": "notification-service", "label": "Notifications", "kind": "service", "x": 355, "y": 320},
+    {"id": "integration-service", "label": "Integrations", "kind": "service", "x": 575, "y": 60},
+    {"id": "postgres", "label": "PostgreSQL", "kind": "infra", "x": 815, "y": 95},
+    {"id": "redis", "label": "Redis", "kind": "infra", "x": 815, "y": 195},
+    {"id": "kafka", "label": "Kafka", "kind": "infra", "x": 815, "y": 295},
+]
+
+_TOPOLOGY_EDGES: list[dict[str, Any]] = [
+    {"from": "api-gateway", "to": "auth-service", "protocol": "http"},
+    {"from": "api-gateway", "to": "project-task-service", "protocol": "http"},
+    {"from": "api-gateway", "to": "background-job-service", "protocol": "http"},
+    {"from": "api-gateway", "to": "notification-service", "protocol": "http"},
+    {"from": "api-gateway", "to": "integration-service", "protocol": "http"},
+    {"from": "background-job-service", "to": "background-job-worker", "protocol": "kafka", "topic": "background-jobs"},
+    {"from": "background-job-service", "to": "background-job-scheduler", "protocol": "sql"},
+    {"from": "auth-service", "to": "postgres", "protocol": "sql"},
+    {"from": "auth-service", "to": "redis", "protocol": "redis"},
+    {"from": "project-task-service", "to": "postgres", "protocol": "sql"},
+    {"from": "project-task-service", "to": "redis", "protocol": "redis"},
+    {"from": "background-job-service", "to": "postgres", "protocol": "sql"},
+    {"from": "background-job-service", "to": "redis", "protocol": "redis"},
+    {"from": "background-job-service", "to": "kafka", "protocol": "kafka", "topic": "background-jobs"},
+    {"from": "background-job-worker", "to": "postgres", "protocol": "sql"},
+    {"from": "background-job-worker", "to": "redis", "protocol": "redis"},
+    {"from": "background-job-worker", "to": "kafka", "protocol": "kafka", "topic": "background-jobs"},
+    {"from": "background-job-scheduler", "to": "postgres", "protocol": "sql"},
+    {"from": "background-job-scheduler", "to": "redis", "protocol": "redis"},
+    {"from": "background-job-scheduler", "to": "kafka", "protocol": "kafka", "topic": "background-jobs"},
+    {"from": "notification-service", "to": "postgres", "protocol": "sql"},
+    {"from": "notification-service", "to": "redis", "protocol": "redis"},
+    {"from": "notification-service", "to": "kafka", "protocol": "kafka", "topic": "notification-events"},
+    {"from": "integration-service", "to": "postgres", "protocol": "sql"},
+    {"from": "integration-service", "to": "redis", "protocol": "redis"},
+]
+
+
+@router.get("/api/topology")
+def get_topology(user: DashboardUser = Depends(get_dashboard_user)):
+    """Authenticated real service dependency topology (no secrets)."""
+    return {
+        "nodes": _TOPOLOGY_NODES,
+        "edges": _TOPOLOGY_EDGES,
+    }
+
+
+@router.get("/api/story/events")
+def get_story_events(
+    after_seq: int = 0,
+    incident_id: int | None = None,
+    limit: int = 100,
+    user: DashboardUser = Depends(get_dashboard_user),
+):
+    sf = _get_session_factory()
+    if incident_id is not None:
+        db = sf()
+        try:
+            inc = db.get(IncidentRecord, incident_id)
+            if inc is not None and inc.tenant_id != user.tenant_id:
+                raise HTTPException(status_code=403, detail="Cross-tenant access denied")
+        finally:
+            db.close()
+    events = list_story_events(
+        sf,
+        tenant_id=user.tenant_id,
+        after_seq=after_seq,
+        incident_id=incident_id,
+        limit=limit,
+    )
+    last_seq = events[-1]["seq"] if events else max(0, int(after_seq))
+    return {"events": events, "last_seq": last_seq}
+
+
+@router.get("/api/story/stream")
+async def stream_story_events(
+    request: Request,
+    after_seq: int = 0,
+    incident_id: int | None = None,
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    user: DashboardUser = Depends(get_dashboard_user),
+):
+    """SSE stream via Authorization header (never token in URL) with resume + keepalive."""
+    import asyncio
+
+    cursor = max(0, int(after_seq))
+    if last_event_id:
+        try:
+            cursor = max(cursor, int(last_event_id.strip()))
+        except ValueError:
+            pass
+    sf = _get_session_factory()
+    if incident_id is not None:
+        db = sf()
+        try:
+            inc = db.get(IncidentRecord, incident_id)
+            if inc is not None and inc.tenant_id != user.tenant_id:
+                raise HTTPException(status_code=403, detail="Cross-tenant access denied")
+        finally:
+            db.close()
+
+    async def event_gen():
+        nonlocal cursor
+        idle_ticks = 0
+        # Send up to 30 iterations (~45s) per stream connection; client resumes seamlessly via Last-Event-ID.
+        for _ in range(30):
+            if await request.is_disconnected():
+                break
+            batch = list_story_events(
+                sf,
+                tenant_id=user.tenant_id,
+                after_seq=cursor,
+                incident_id=incident_id,
+                limit=50,
+            )
+            if batch:
+                idle_ticks = 0
+                for ev in batch:
+                    cursor = ev["seq"]
+                    yield f"id: {ev['seq']}\ndata: {json.dumps(ev)}\n\n"
+            else:
+                idle_ticks += 1
+                if idle_ticks % 2 == 0:
+                    yield ": keepalive\n\n"
+            await asyncio.sleep(1.5)
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.get("/api/story")
+def get_live_system_story(
+    incident_id: int | None = None,
+    user: DashboardUser = Depends(get_dashboard_user),
+):
+    """Real-time snapshot for the Live System Story view (no fabricated states or metrics)."""
+    from backend.failure_simulator.simulator import is_simulation_allowed, list_active_simulations
+    from backend.observability.health import check_worker_heartbeats
+
+    raw_sims = list_active_simulations()
+    active_sims: dict[str, dict[str, Any]] = raw_sims if isinstance(raw_sims, dict) else {}
+    sim_targets = {str(k): v for k, v in active_sims.items() if isinstance(v, dict)}
+    worker_hb = check_worker_heartbeats("background-job-worker")
+    services: dict[str, dict[str, Any]] = {}
+    prom_url = os.getenv("PROMETHEUS_URL", "http://prometheus:9090").rstrip("/")
+    with httpx.Client(timeout=1.5) as client:
+        for svc, url in SERVICE_PROBE_URLS.items():
+            if svc == "api-gateway":
+                gw_sim = sim_targets.get("api-gateway")
+                services[svc] = {
+                    "status": "degraded" if gw_sim else "healthy",
+                    "dependencies": {},
+                    "metrics": _collect_prometheus_metrics(svc, prom_url),
+                }
+                continue
+            try:
+                r = client.get(url)
+                data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+                st = "healthy" if r.status_code == 200 else "failed"
+                services[svc] = {
+                    "status": st,
+                    "dependencies": data.get("dependencies", {}),
+                    "metrics": _collect_prometheus_metrics(svc, prom_url),
+                }
+            except Exception:
+                services[svc] = {"status": "failed", "dependencies": {}, "metrics": {}}
+
+    services["background-job-worker"] = {
+        "status": worker_hb.get("status", "unknown"),
+        "healthy_workers": worker_hb.get("healthy_workers") or [],
+        "stale_workers": worker_hb.get("stale_workers") or [],
+        "metrics": _collect_prometheus_metrics("background-job-worker", prom_url),
+    }
+
+    # Real traffic measurement (used so edge flow animates ONLY when measured traffic exists)
+    traffic_rps: dict[str, float] = {}
+    with httpx.Client(timeout=1.5) as client:
+        try:
+            tr = client.get(
+                f"{prom_url}/api/v1/query",
+                params={"query": "sum by (service) (rate(http_requests_total[5m]))"},
+            )
+            if tr.status_code == 200:
+                for item in tr.json().get("data", {}).get("result", []):
+                    svc_name = str(item.get("metric", {}).get("service") or "")
+                    val = float(item["value"][1])
+                    if svc_name and val == val:
+                        traffic_rps[svc_name] = round(val, 4)
+        except Exception:
+            pass
+
+    # Derive real dependency states from live simulations + probed service deps
+    deps_status = {
+        "postgres": "failed" if "postgres" in sim_targets else "healthy",
+        "redis": "healthy",
+        "kafka": "degraded" if "kafka" in sim_targets else "healthy",
+    }
+    if "integration-service" in sim_targets and services.get("integration-service", {}).get("status") == "healthy":
+        services["integration-service"]["status"] = "degraded"
+    if "postgres" in sim_targets:
+        for dep_svc in ("auth-service", "project-task-service", "background-job-service", "notification-service"):
+            if dep_svc in services and services[dep_svc]["status"] == "healthy":
+                services[dep_svc]["status"] = "at_risk"
+
+    sf = _get_session_factory()
+    db = sf()
+    try:
+        recent_incidents = [
+            {"id": i.id, "affected_service": i.affected_service, "failure_type": i.failure_type, "status": i.status}
+            for i in db.scalars(
+                select(IncidentRecord)
+                .where(IncidentRecord.tenant_id == user.tenant_id)
+                .order_by(IncidentRecord.id.desc())
+                .limit(15)
+            ).all()
+        ]
+        if incident_id is not None:
+            inc = db.get(IncidentRecord, incident_id)
+            if inc is not None and inc.tenant_id != user.tenant_id:
+                raise HTTPException(status_code=403, detail="Cross-tenant access denied")
+        else:
+            inc = db.scalar(
+                select(IncidentRecord)
+                .where(IncidentRecord.tenant_id == user.tenant_id)
+                .order_by(IncidentRecord.id.desc())
+            )
+
+        if inc is None:
+            return {
+                "stage": "healthy_baseline" if not sim_targets else "failure_triggered",
+                "simulation_allowed": is_simulation_allowed(),
+                "active_simulations": active_sims,
+                "services": services,
+                "dependencies": deps_status,
+                "traffic_rps": traffic_rps,
+                "recent_incidents": recent_incidents,
+                "incident": None,
+                "ml_finding": None,
+                "decision": None,
+                "recovery_history": None,
+                "escalation": None,
+                "events": [],
+                "polled_at": datetime.now(timezone.utc).isoformat(),
+            }
+
+        anoms = db.scalars(
+            select(AnomalyFinding)
+            .where(AnomalyFinding.incident_id == inc.id)
+            .order_by(AnomalyFinding.id.desc())
+        ).all()
+        decs = db.scalars(
+            select(RecoveryDecisionRecord)
+            .where(
+                RecoveryDecisionRecord.incident_id == inc.id,
+                RecoveryDecisionRecord.tenant_id == user.tenant_id,
+            )
+            .order_by(RecoveryDecisionRecord.id.desc())
+        ).all()
+        hist = db.scalar(
+            select(RecoveryHistory)
+            .where(RecoveryHistory.incident_id == inc.id)
+            .order_by(RecoveryHistory.id.desc())
+        )
+        esc = db.scalar(
+            select(EscalationRecord)
+            .where(
+                EscalationRecord.incident_id == inc.id,
+                EscalationRecord.tenant_id == user.tenant_id,
+            )
+            .order_by(EscalationRecord.id.desc())
+        )
+
+        # Link exact executed decision via recovery_history_id when available
+        dec = None
+        if hist is not None:
+            dec = next((d for d in decs if d.recovery_history_id == hist.id), None)
+        if dec is None:
+            dec = next((d for d in decs if d.execution_status != "not_executed"), None)
+        if dec is None and decs:
+            dec = decs[0]
+
+        ml = anoms[0] if anoms else None
+        av = json.loads(dec.app_verification_json or "null") if (dec and dec.app_verification_json) else None
+
+        # Derive honest lifecycle stage strictly from persisted state (no green without verified recovery)
+        has_verified_pass = (
+            (dec is not None and dec.outcome_verified)
+            or (hist is not None and hist.verification_status == "passed")
+        )
+        if inc.status == "resolved" and has_verified_pass:
+            stage = "verified_resolved"
+        elif inc.status == "failed" or (hist is not None and hist.outcome == "failed"):
+            stage = "failed"
+        elif esc is not None and esc.status in {"open", "acknowledged", "investigating"}:
+            stage = "escalated"
+        elif dec is not None and not dec.safety_approved:
+            stage = "blocked"
+        elif hist is not None and hist.outcome == "pending":
+            stage = "recovering"
+        elif dec is not None:
+            stage = "ai_diagnosis"
+        elif ml is not None:
+            stage = "impact_detected"
+        else:
+            stage = "failure_triggered"
+
+        events: list[dict[str, Any]] = []
+        if inc.detected_at:
+            events.append({
+                "stage": "detection",
+                "timestamp": inc.detected_at.isoformat(),
+                "status": inc.severity,
+                "label": f"Incident #{inc.id} detected on {inc.affected_service} ({inc.failure_type})",
+            })
+        if ml is not None and ml.detected_at:
+            events.append({
+                "stage": "ml_finding",
+                "timestamp": ml.detected_at.isoformat(),
+                "status": "anomaly" if ml.is_anomaly else "normal",
+                "label": f"{ml.detector_source}: {ml.anomaly_type} (score {ml.anomaly_score:.3f})",
+            })
+        if dec is not None and dec.created_at:
+            events.append({
+                "stage": "ai_diagnosis",
+                "timestamp": dec.created_at.isoformat(),
+                "status": dec.recommender_source,
+                "label": f"Diagnosis: {dec.diagnosed_root_cause} → {dec.recommended_action} (confidence {dec.confidence:.2f})",
+            })
+            events.append({
+                "stage": "safety_decision",
+                "timestamp": dec.created_at.isoformat(),
+                "status": "approved" if dec.safety_approved else "rejected",
+                "label": f"Safety {'APPROVED' if dec.safety_approved else 'REJECTED'} · Approval: {dec.approval_status}",
+            })
+        if hist is not None and hist.started_at:
+            events.append({
+                "stage": "recovery_execution",
+                "timestamp": hist.started_at.isoformat(),
+                "status": hist.outcome,
+                "label": f"Coordinator executed {hist.recovery_action} (attempt #{hist.attempt_number}) → {hist.outcome}",
+            })
+        if hist is not None and hist.completed_at and hist.verification_status:
+            events.append({
+                "stage": "verification",
+                "timestamp": hist.completed_at.isoformat(),
+                "status": hist.verification_status,
+                "label": f"Application verification: {hist.verification_status}",
+            })
+        if esc is not None and esc.created_at:
+            events.append({
+                "stage": "escalation",
+                "timestamp": esc.created_at.isoformat(),
+                "status": esc.status,
+                "label": f"Escalation #{esc.id} routed to {esc.team} ({esc.notification_status})",
+            })
+        if inc.resolved_at:
+            events.append({
+                "stage": "outcome",
+                "timestamp": inc.resolved_at.isoformat(),
+                "status": inc.status,
+                "label": f"Final outcome: {inc.status}",
+            })
+        events.sort(key=lambda e: e["timestamp"])
+
+        return {
+            "stage": stage,
+            "simulation_allowed": is_simulation_allowed(),
+            "active_simulations": active_sims,
+            "services": services,
+            "dependencies": deps_status,
+            "traffic_rps": traffic_rps,
+            "recent_incidents": recent_incidents,
+            "incident": {
+                "id": inc.id,
+                "affected_service": inc.affected_service,
+                "failure_type": inc.failure_type,
+                "severity": inc.severity,
+                "status": inc.status,
+                "detected_at": inc.detected_at,
+                "resolved_at": inc.resolved_at,
+            },
+            "ml_finding": {
+                "detector_source": ml.detector_source,
+                "anomaly_type": ml.anomaly_type,
+                "anomaly_score": ml.anomaly_score,
+                "is_anomaly": ml.is_anomaly,
+                "detection_latency_ms": ml.detection_latency_ms,
+                "metrics": json.loads(ml.metrics_json or "{}"),
+            } if ml else None,
+            "decision": {
+                "id": dec.id,
+                "recommender_source": dec.recommender_source,
+                "model_name": dec.model_name,
+                "diagnosed_root_cause": dec.diagnosed_root_cause,
+                "recommended_action": dec.recommended_action,
+                "confidence": dec.confidence,
+                "reasoning": dec.reasoning,
+                "safety_approved": dec.safety_approved,
+                "safety_reasons": json.loads(dec.safety_reasons_json or "[]"),
+                "approval_status": dec.approval_status,
+                "execution_status": dec.execution_status,
+                "app_verification_status": dec.app_verification_status,
+                "app_verification": av,
+                "outcome_verified": dec.outcome_verified,
+            } if dec else None,
+            "recovery_history": {
+                "id": hist.id,
+                "action": hist.recovery_action,
+                "attempt": hist.attempt_number,
+                "target": hist.target_resource,
+                "outcome": hist.outcome,
+                "verification_status": hist.verification_status,
+                "error_summary": _summarize_recovery_error(hist.details) if hist.outcome == "failed" else (hist.details or ""),
+                "started_at": hist.started_at,
+                "completed_at": hist.completed_at,
+            } if hist else None,
+            "escalation": {
+                "id": esc.id,
+                "team": esc.team,
+                "status": esc.status,
+                "notification_status": esc.notification_status,
+                "open_reason": json.loads(esc.summary_json or "{}").get("reason", ""),
+            } if esc else None,
+            "events": events,
+            "polled_at": datetime.now(timezone.utc).isoformat(),
+        }
+    finally:
+        db.close()

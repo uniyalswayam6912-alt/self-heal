@@ -211,6 +211,13 @@ def run_worker():
 
                 record_worker_heartbeat("background-job-worker", ttl_seconds=30, instance_id=WORKER_INSTANCE_ID)
                 records = consumer.poll(timeout_ms=2000)
+                # Re-check simulation after poll returns so an in-flight poll never consumes
+                # backlog messages published immediately after interrupt_consumption starts.
+                kafka_sim_after = get_active_simulation("kafka")
+                if kafka_sim_after is not None and kafka_sim_after.get("failure_type") == "interrupt_consumption":
+                    logger.warning("Kafka consumption interrupted after poll; leaving messages uncommitted")
+                    time.sleep(1)
+                    continue
                 for _tp, messages in records.items():
                     for message in messages:
                         try:
