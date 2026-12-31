@@ -21,6 +21,16 @@ services:
       SERVICE_API_KEY: ${SERVICE_API_KEY:-}
       APP_ENV: ${APP_ENV:-development}
       FAILURE_SIMULATION_ENABLED: ${FAILURE_SIMULATION_ENABLED:-false}
+      AUTONOMY_ENABLED: ${AUTONOMY_ENABLED:-false}
+      AUTONOMOUS_ENABLED_PAIRS: ${AUTONOMOUS_ENABLED_PAIRS:-}
+      RECOVERY_KILL_SWITCH: ${RECOVERY_KILL_SWITCH:-false}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_API_URL: ${LLM_API_URL:-https://api.openai.com/v1/chat/completions}
+      LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
+      KUBECONFIG: /root/.kube/config
+      K8S_NAMESPACE: ${K8S_NAMESPACE:-self-heal}
+    volumes:
+      - ${USERPROFILE:-${HOME}}/.kube:/root/.kube:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=3)"]
       interval: 10s
@@ -134,7 +144,8 @@ services:
     build:
       context: .
       dockerfile: backend/background_job_service/Dockerfile
-    container_name: self-heal-background-job-worker
+    deploy:
+      replicas: 2
     command: ["python", "-m", "backend.background_job_service.worker"]
     environment:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in your .env file}
@@ -381,8 +392,13 @@ services:
       AUTONOMOUS_ENABLED_PAIRS: ${AUTONOMOUS_ENABLED_PAIRS:-}
       RECOVERY_KILL_SWITCH: ${RECOVERY_KILL_SWITCH:-false}
       LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_API_URL: ${LLM_API_URL:-https://api.openai.com/v1/chat/completions}
       LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
       APP_ENV: ${APP_ENV:-development}
+      KUBECONFIG: /root/.kube/config
+      K8S_NAMESPACE: ${K8S_NAMESPACE:-self-heal}
+    volumes:
+      - ${USERPROFILE:-${HOME}}/.kube:/root/.kube:ro
     depends_on:
       db:
         condition: service_healthy

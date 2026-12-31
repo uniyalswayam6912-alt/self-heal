@@ -453,3 +453,190 @@ def test_dashboard_fails_closed_on_missing_null_mismatch_or_db_error(dashboard_c
     monkeypatch.setattr(dashboard_router, "_get_session_factory", lambda: (_ for _ in ()).throw(RuntimeError("db down")))
     t_valid = _make_token(secret, user_id=51, email="mismatch@example.com", tenant_id="tenant-a")
     assert client.get("/dashboard/api/overview", headers={"Authorization": f"Bearer {t_valid}"}).status_code == 503
+
+
+def test_dashboard_history_and_recovery_lab(dashboard_client, db_session_factory, monkeypatch):
+    client, secret = dashboard_client
+    _ensure_user(db_session_factory, 1, "lab@example.com", "tenant-a")
+    token = _make_token(secret, user_id=1, email="lab@example.com", tenant_id="tenant-a")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # History endpoint returns tenant-scoped recovery history
+    hist_res = client.get("/dashboard/api/history", headers=headers)
+    assert hist_res.status_code == 200
+    assert "history" in hist_res.json()
+
+    # Lab status works
+    status_res = client.get("/dashboard/api/lab/status", headers=headers)
+    assert status_res.status_code == 200
+    assert "worker_crash" in status_res.json()["scenarios"]
+
+    # Lab trigger blocked in production
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("FAILURE_SIMULATION_ENABLED", "true")
+    prod_res = client.post(
+        "/dashboard/api/lab/trigger",
+        headers=headers,
+        json={"scenario": "postgres_failure", "duration_seconds": 10, "auto_recover": True},
+    )
+    assert prod_res.status_code == 403
+
+    # Lab trigger works in testing and escalates postgres_failure safely
+    monkeypatch.setenv("APP_ENV", "testing")
+    monkeypatch.setenv("FAILURE_SIMULATION_ENABLED", "true")
+    trig_res = client.post(
+        "/dashboard/api/lab/trigger",
+        headers=headers,
+        json={"scenario": "postgres_failure", "duration_seconds": 10, "auto_recover": True},
+    )
+    assert trig_res.status_code == 200
+    body = trig_res.json()
+    assert body["scenario"] == "postgres_failure"
+    assert body["recovery_pipeline"]["status"] == "escalated"
+
+    # Lab restore clears active simulations
+    res_restore = client.post("/dashboard/api/lab/restore", headers=headers)
+    assert res_restore.status_code == 200
+    assert res_restore.json()["status"] == "restored"
+
+
+def test_lab_worker_crash_2_replicas_recommends_restart_pod_vs_1_replica_escalates(dashboard_client, db_session_factory, monkeypatch):
+    from backend.observability import health
+    from backend.recovery_intelligence import evidence as ev_mod
+
+    client, secret = dashboard_client
+    _ensure_user(db_session_factory, 1, "lab2@example.com", "tenant-a")
+    token = _make_token(secret, user_id=1, email="lab2@example.com", tenant_id="tenant-a")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    monkeypatch.setenv("APP_ENV", "testing")
+    monkeypatch.setenv("FAILURE_SIMULATION_ENABLED", "true")
+    monkeypatch.setattr(health, "check_redis", lambda: "healthy")
+    monkeypatch.setattr(ev_mod, "_check_kafka_tcp", lambda: True)
+
+    expired = []
+    monkeypatch.setattr(health, "expire_worker_heartbeat", lambda name, instance_id=None: expired.append(instance_id))
+
+    # Case A: 2 worker replicas -> crashing worker-1 leaves worker-2 healthy -> recommends restart_pod
+    def _hb_two(name):
+        if "worker-1" in expired:
+            return {"status": "degraded", "healthy_workers": ["worker-2"], "stale_workers": ["worker-1"]}
+        return {"status": "healthy", "healthy_workers": ["worker-1", "worker-2"], "stale_workers": []}
+
+    monkeypatch.setattr(health, "check_worker_heartbeats", _hb_two)
+    res_2 = client.post(
+        "/dashboard/api/lab/trigger",
+        headers=headers,
+        json={"scenario": "worker_crash", "duration_seconds": 15, "auto_recover": False},
+    )
+    assert res_2.status_code == 200
+    body_2 = res_2.json()
+    assert body_2["worker_heartbeats"]["healthy_workers"] == ["worker-2"]
+    assert body_2["recovery_pipeline"]["recommended_action"] == "restart_pod"
+    assert body_2["recovery_pipeline"]["safety_approved"] is True
+
+    # Case B: 1 worker replica -> crashing worker-only leaves 0 healthy -> escalates (unknown), never deletes sole worker
+    expired.clear()
+
+    def _hb_one(name):
+        if "worker-only" in expired:
+            return {"status": "unhealthy", "healthy_workers": [], "stale_workers": ["worker-only"]}
+        return {"status": "healthy", "healthy_workers": ["worker-only"], "stale_workers": []}
+
+    monkeypatch.setattr(health, "check_worker_heartbeats", _hb_one)
+    res_1 = client.post(
+        "/dashboard/api/lab/trigger",
+        headers=headers,
+        json={"scenario": "worker_crash", "duration_seconds": 15, "auto_recover": False},
+    )
+    assert res_1.status_code == 200
+    body_1 = res_1.json()
+    assert body_1["worker_heartbeats"]["healthy_workers"] == []
+    assert body_1["recovery_pipeline"]["recommended_action"] == "unknown"
+    assert body_1["recovery_pipeline"]["safety_approved"] is False
+
+
+def test_lab_worker_crash_auto_recover_executes_when_restricted_autonomy_enabled(dashboard_client, db_session_factory, monkeypatch):
+    from backend.observability import health
+    from backend.recovery_intelligence import evidence as ev_mod
+    from backend.recovery_intelligence import service as svc_mod
+
+    client, secret = dashboard_client
+    _ensure_user(db_session_factory, 1, "lab3@example.com", "tenant-a")
+    token = _make_token(secret, user_id=1, email="lab3@example.com", tenant_id="tenant-a")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    monkeypatch.setenv("APP_ENV", "testing")
+    monkeypatch.setenv("FAILURE_SIMULATION_ENABLED", "true")
+    monkeypatch.setenv("AUTONOMY_ENABLED", "true")
+    monkeypatch.setenv("AUTONOMOUS_ENABLED_PAIRS", "worker_or_process_crash:restart_pod:background-job-worker")
+
+    monkeypatch.setattr(health, "check_redis", lambda: "healthy")
+    monkeypatch.setattr(ev_mod, "_check_kafka_tcp", lambda: True)
+
+    expired = []
+    monkeypatch.setattr(health, "expire_worker_heartbeat", lambda name, instance_id=None: expired.append(instance_id))
+
+    def _hb_two(name):
+        if "worker-1" in expired:
+            return {"status": "degraded", "healthy_workers": ["worker-2"], "stale_workers": ["worker-1"]}
+        return {"status": "healthy", "healthy_workers": ["worker-1", "worker-2"], "stale_workers": []}
+
+    monkeypatch.setattr(health, "check_worker_heartbeats", _hb_two)
+    monkeypatch.setattr(
+        ev_mod,
+        "_collect_app_signals",
+        lambda db: {
+            "postgres_healthy": True,
+            "redis_healthy": True,
+            "kafka_healthy": True,
+            "db_connections_pct": 20.0,
+            "worker_heartbeats": _hb_two("background-job-worker"),
+            "worker_heartbeats_healthy": "worker-1" not in expired,
+            "canary_job_completed": True,
+            "duplicate_job_executions": 0,
+        },
+    )
+
+    class _FakeK8s:
+        def _ensure_clients(self):
+            pass
+
+        def restart_pod(self, deployment_name, stale_instances=None, timeout_seconds=60):
+            return f"pod/{stale_instances[0]}" if stale_instances else "pod/worker-1"
+
+        def wait_for_deployment_ready(self, deployment_name, timeout_seconds=60):
+            return True
+
+    from backend.recovery_coordinator.coordinator import RecoveryCoordinator as _RC
+    from backend.recovery_coordinator.policies import PolicyConfig
+    monkeypatch.setattr(
+        dashboard_router,
+        "RecoveryCoordinator",
+        lambda session_factory: _RC(
+            session_factory=session_factory,
+            k8s_client=_FakeK8s(),
+            policy_config=PolicyConfig(cooldown_seconds=0, max_retries=2),
+            verifier_fn=lambda *a, **kw: (True, "ready"),
+        ),
+    )
+
+    # 1. Worker crash with healthy replica -> autonomous_executed
+    res = client.post(
+        "/dashboard/api/lab/trigger",
+        headers=headers,
+        json={"scenario": "worker_crash", "duration_seconds": 15, "auto_recover": True},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["recovery_pipeline"]["status"] == "autonomous_executed"
+    assert body["recovery_pipeline"]["risk_level"] == "low"
+
+    # 2. Non-worker fault (postgres_failure) still escalates even with AUTONOMY_ENABLED=true
+    res_pg = client.post(
+        "/dashboard/api/lab/trigger",
+        headers=headers,
+        json={"scenario": "postgres_failure", "duration_seconds": 15, "auto_recover": True},
+    )
+    assert res_pg.status_code == 200
+    assert res_pg.json()["recovery_pipeline"]["status"] == "escalated"

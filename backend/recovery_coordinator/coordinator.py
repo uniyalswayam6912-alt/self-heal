@@ -9,7 +9,7 @@ import httpx
 from sqlalchemy import create_engine, select, update
 from sqlalchemy.orm import sessionmaker
 
-from backend.observability.health import check_worker_heartbeats
+from backend.observability.health import check_worker_heartbeats, remove_worker_heartbeat
 from backend.observability.incidents import (
     IncidentRecord,
     RecoveryDecisionRecord,
@@ -400,6 +400,8 @@ class RecoveryCoordinator:
                                 stale_instances=hb_state.get("stale_workers") or [],
                                 timeout_seconds=self.policy_config.timeout_seconds,
                             )
+                            if isinstance(target_res, str) and target_res.startswith("pod/"):
+                                remove_worker_heartbeat("background-job-worker", instance_id=target_res[4:])
                         except TypeError:
                             target_res = self.k8s_client.restart_pod(decision.target_deployment)
                     else:

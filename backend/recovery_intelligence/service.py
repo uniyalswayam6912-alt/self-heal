@@ -1,5 +1,6 @@
 import json
 import os
+import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -48,6 +49,66 @@ def _get_recent_attempt_state(db, service_name: str, cfg: PolicyConfig) -> tuple
         .order_by(RecoveryHistory.started_at.desc())
     ).all()
     return len(histories), (histories[0].started_at if histories else None)
+
+
+def _verify_worker_canary_job(session_factory, timeout_seconds: float = 65.0) -> dict[str, Any] | None:
+    """Submit a real canary service_health_check job via PostgreSQL + Kafka and verify completion without retries/duplicates."""
+    from kafka import KafkaProducer
+    from sqlalchemy import text
+
+    bootstrap = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "").strip()
+    if not bootstrap:
+        return None
+
+    db = session_factory()
+    job_id = None
+    try:
+        res = db.execute(
+            text(
+                "INSERT INTO jobs (job_type, source_service, status, input_data, retry_count, max_retries) "
+                "VALUES ('service_health_check', 'recovery-verifier', 'queued', '{}', 0, 1) RETURNING id"
+            )
+        )
+        job_id = res.scalar()
+        db.commit()
+    except Exception:
+        db.rollback()
+        return None
+    finally:
+        db.close()
+
+    if job_id is None:
+        return None
+
+    try:
+        producer = KafkaProducer(
+            bootstrap_servers=[s.strip() for s in bootstrap.split(",") if s.strip()],
+            value_serializer=lambda v: json.dumps(v).encode("utf-8"),
+            request_timeout_ms=3000,
+        )
+        producer.send("background-jobs", {"event_type": "job.created", "job_id": int(job_id), "job_type": "service_health_check"}).get(timeout=5)
+        producer.close()
+    except Exception:
+        return None
+
+    deadline = time.time() + timeout_seconds
+    while time.time() < deadline:
+        db_poll = session_factory()
+        try:
+            row = db_poll.execute(
+                text("SELECT status, retry_count FROM jobs WHERE id = :jid"),
+                {"jid": int(job_id)},
+            ).first()
+            if row is not None:
+                st, retries = row[0], int(row[1] or 0)
+                if st == "completed":
+                    return {"canary_job_completed": True, "duplicate_job_executions": 0 if retries == 0 else retries}
+                if st == "failed":
+                    return {"canary_job_completed": False}
+        finally:
+            db_poll.close()
+        time.sleep(1.0)
+    return {"canary_job_completed": False}
 
 
 def _get_incident_failed_attempts(db, incident_id: int) -> list[dict[str, Any]]:
@@ -410,6 +471,14 @@ def execute_approved_decision(
             "coordinator_result": coord_result,
         }
 
+    canary_signals: dict[str, Any] | None = None
+    if (
+        pod_ready
+        and rec.target_service == "background-job-worker"
+        and post_app_signals_override is None
+    ):
+        canary_signals = _verify_worker_canary_job(session_factory)
+
     post_evidence = collect_incident_evidence(
         incident_id=incident_id,
         session_factory=session_factory,
@@ -422,6 +491,10 @@ def execute_approved_decision(
         cooldown_seconds=cfg.cooldown_seconds,
         max_retries=cfg.max_retries,
     )
+    if canary_signals is not None:
+        merged_app = dict(post_evidence.app_signals or {})
+        merged_app.update(canary_signals)
+        post_evidence = replace(post_evidence, app_signals=merged_app)
     app_outcome = verify_application_outcome(post_evidence, pod_ready=pod_ready, pre_evidence=fresh_evidence)
 
     should_escalate = False
@@ -457,12 +530,19 @@ def execute_approved_decision(
                 latest_hist.outcome = "failed"
                 latest_hist.verification_status = app_outcome.status
                 latest_hist.details = app_outcome.summary
-            record_circuit_breaker_outcome(db, rec.target_service, success=False, reason=app_outcome.summary)
+                record_circuit_breaker_outcome(db, rec.target_service, success=False, reason=app_outcome.summary)
+            elif latest_hist is None and pod_ready:
+                record_circuit_breaker_outcome(db, rec.target_service, success=False, reason=app_outcome.summary)
 
             attempted_list = _get_incident_failed_attempts(db, incident_id)
             failed_count = sum(1 for a in attempted_list if a["outcome"] == "failed")
             if inc is not None:
-                if failed_count >= 2:
+                if app_outcome.status == "inconclusive":
+                    inc.status = "open"
+                    inc.resolved_at = None
+                    should_escalate = True
+                    escalation_reason = f"Verification inconclusive: {app_outcome.summary}"
+                elif failed_count >= 2:
                     inc.status = "failed"
                     should_escalate = True
                     escalation_reason = f"Recovery failed {failed_count} times: {app_outcome.summary}"

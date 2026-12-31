@@ -17,7 +17,12 @@ from backend.background_job_service.messaging import (
 )
 from backend.background_job_service.models import Job
 from backend.failure_simulator.simulator import get_active_simulation
-from backend.observability.health import record_worker_heartbeat, remove_worker_heartbeat
+from backend.observability.health import (
+    expire_worker_heartbeat,
+    get_worker_instance_id,
+    record_worker_heartbeat,
+    remove_worker_heartbeat,
+)
 from backend.observability.logging import configure_logging
 from backend.observability.metrics import (
     BACKGROUND_JOB_DURATION_SECONDS,
@@ -26,7 +31,7 @@ from backend.observability.metrics import (
 
 configure_logging("background-job-worker")
 logger = logging.getLogger(__name__)
-WORKER_INSTANCE_ID = os.getenv("HOSTNAME") or f"{socket.gethostname()}-{os.getpid()}"
+WORKER_INSTANCE_ID = get_worker_instance_id()
 atexit.register(remove_worker_heartbeat, "background-job-worker", WORKER_INSTANCE_ID)
 
 
@@ -86,7 +91,9 @@ def process_job(job_id: int, session_factory=SessionLocal) -> str:
 
         worker_sim = get_active_simulation("background-job-worker")
         if worker_sim is not None and worker_sim.get("failure_type") == "crash":
-            raise RuntimeError("Simulated background job worker crash")
+            target_pod = (worker_sim.get("params") or {}).get("target_pod")
+            if not target_pod or target_pod == WORKER_INSTANCE_ID:
+                raise RuntimeError("Simulated background job worker crash")
 
         start_time = time.perf_counter()
         input_data = _parse_input_data(job.input_data)
@@ -186,6 +193,14 @@ def run_worker():
                     logger.warning("Background job worker paused due to active failure simulation")
                     time.sleep(1)
                     continue
+
+                if worker_sim is not None and worker_sim.get("failure_type") == "crash":
+                    target_pod = (worker_sim.get("params") or {}).get("target_pod")
+                    if not target_pod or target_pod == WORKER_INSTANCE_ID:
+                        logger.error("Background job worker %s crashed due to active simulation; stopping heartbeats and polling", WORKER_INSTANCE_ID)
+                        expire_worker_heartbeat("background-job-worker", instance_id=WORKER_INSTANCE_ID)
+                        time.sleep(1)
+                        continue
 
                 kafka_sim = get_active_simulation("kafka")
                 if kafka_sim is not None and kafka_sim.get("failure_type") == "interrupt_consumption":

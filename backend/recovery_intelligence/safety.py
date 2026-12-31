@@ -76,11 +76,19 @@ def validate_recommendation(
     current_replicas = evidence.k8s_state.get("replicas")
     ready_replicas = evidence.k8s_state.get("ready_replicas")
 
-    if action == "restart_pod" and current_replicas is not None and ready_replicas is not None:
-        if int(current_replicas) < 2 or int(ready_replicas) < 1:
-            reasons.append(
-                f"Low-risk restart_pod requires at least 2 replicas with >=1 healthy replica remaining (got {ready_replicas}/{current_replicas})."
-            )
+    if action == "restart_pod":
+        if current_replicas is not None and ready_replicas is not None:
+            if int(current_replicas) < 2 or int(ready_replicas) < 1:
+                reasons.append(
+                    f"Low-risk restart_pod requires at least 2 replicas with >=1 healthy replica remaining (got {ready_replicas}/{current_replicas})."
+                )
+        else:
+            hb = (evidence.app_signals or {}).get("worker_heartbeats") or {}
+            healthy_workers = hb.get("healthy_workers") or []
+            if len(healthy_workers) < 1:
+                reasons.append(
+                    "Low-risk restart_pod requires at least one confirmed healthy remaining worker replica."
+                )
 
     if action == "scale_deployment":
         if recommendation.requested_replicas is None:

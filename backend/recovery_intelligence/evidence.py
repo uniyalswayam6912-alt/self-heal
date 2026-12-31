@@ -121,6 +121,10 @@ class OperationalEvidence:
                 "db_connections_bucket": _bucket(app.get("db_connections_pct"), (50, 75, 85, 95)),
                 "queued_jobs_bucket": _bucket(jobs_by_status.get("queued"), (10, 50, 100)),
                 "failed_jobs_nonzero": int(jobs_by_status.get("failed", 0) or 0) > 0,
+                "postgres_healthy": app.get("postgres_healthy"),
+                "redis_healthy": app.get("redis_healthy"),
+                "kafka_healthy": app.get("kafka_healthy"),
+                "worker_heartbeats_healthy": app.get("worker_heartbeats_healthy"),
             },
             "recent_recovery_count": len(self.recent_recovery_history),
         }
@@ -235,9 +239,10 @@ def _collect_app_signals(db) -> dict[str, Any]:
 
     try:
         hb = check_worker_heartbeats("background-job-worker")
-        if hb.get("status") not in {"not_configured", "redis_unavailable"}:
+        hb_status = hb.get("status")
+        if hb_status in {"healthy", "degraded", "unhealthy"}:
             signals["worker_heartbeats"] = hb
-            signals["worker_heartbeats_healthy"] = hb.get("status") == "healthy"
+            signals["worker_heartbeats_healthy"] = (hb_status == "healthy")
     except Exception:
         pass
 

@@ -169,6 +169,12 @@ class EscalationAssignRequest(BaseModel):
     assignee: str = Field(min_length=1, max_length=120)
 
 
+class LabTriggerRequest(BaseModel):
+    scenario: str = Field(default="worker_crash")
+    duration_seconds: int = Field(default=20, ge=5, le=120)
+    auto_recover: bool = Field(default=True)
+
+
 @router.get("", response_class=HTMLResponse)
 def serve_dashboard():
     if not STATIC_HTML_PATH.exists():
@@ -666,3 +672,170 @@ def update_dashboard_policies(
         }
     finally:
         db.close()
+
+
+@router.get("/api/history")
+def list_recovery_history(user: DashboardUser = Depends(get_dashboard_user)):
+    sf = _get_session_factory()
+    db = sf()
+    try:
+        rows = db.execute(
+            select(RecoveryHistory, IncidentRecord)
+            .join(IncidentRecord, RecoveryHistory.incident_id == IncidentRecord.id)
+            .where(IncidentRecord.tenant_id == user.tenant_id)
+            .order_by(RecoveryHistory.id.desc())
+            .limit(100)
+        ).all()
+        return {
+            "history": [
+                {
+                    "id": h.id,
+                    "incident_id": h.incident_id,
+                    "affected_service": inc.affected_service,
+                    "failure_type": inc.failure_type,
+                    "incident_status": inc.status,
+                    "action": h.recovery_action,
+                    "attempt": h.attempt_number,
+                    "target": h.target_resource,
+                    "outcome": h.outcome,
+                    "verification_status": h.verification_status,
+                    "details": h.details,
+                    "started_at": h.started_at,
+                    "completed_at": h.completed_at,
+                }
+                for h, inc in rows
+            ]
+        }
+    finally:
+        db.close()
+
+
+_LAB_SCENARIOS = {
+    "worker_crash": ("background-job-worker", "crash", "worker_or_process_crash"),
+    "api_gateway_http_500": ("api-gateway", "http_500", "service_unhealthy"),
+    "api_gateway_latency": ("api-gateway", "latency", "high_latency"),
+    "kafka_lag": ("kafka", "interrupt_consumption", "kafka_consumer_backlog"),
+    "postgres_failure": ("postgres", "connection_failure", "database_saturation"),
+    "integration_rate_limit": ("integration-service", "http_429", "external_api_degradation"),
+}
+
+
+@router.get("/api/lab/status")
+def get_lab_status(user: DashboardUser = Depends(get_dashboard_user)):
+    from backend.failure_simulator.simulator import is_simulation_allowed, list_active_simulations
+    from backend.observability.health import check_worker_heartbeats
+
+    return {
+        "tenant_id": user.tenant_id,
+        "simulation_allowed": is_simulation_allowed(),
+        "app_env": os.getenv("APP_ENV", "development"),
+        "scenarios": list(_LAB_SCENARIOS.keys()),
+        "active_simulations": list_active_simulations(),
+        "worker_heartbeats": check_worker_heartbeats("background-job-worker"),
+    }
+
+
+@router.post("/api/lab/trigger")
+def trigger_lab_scenario(
+    body: LabTriggerRequest,
+    user: DashboardUser = Depends(get_dashboard_user),
+):
+    from backend.failure_simulator.simulator import assert_simulation_allowed, start_simulation
+    from backend.observability.health import check_worker_heartbeats, expire_worker_heartbeat
+    from backend.recovery_intelligence.service import recommend_for_incident, run_autonomous_recovery
+
+    try:
+        assert_simulation_allowed()
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+    if body.scenario not in _LAB_SCENARIOS:
+        raise HTTPException(status_code=400, detail=f"Unsupported scenario '{body.scenario}'")
+
+    target_service, sim_failure_type, incident_failure_type = _LAB_SCENARIOS[body.scenario]
+    sf = _get_session_factory()
+
+    sim_params: dict[str, Any] = {"triggered_by": user.email, "tenant_id": user.tenant_id}
+    if body.scenario == "worker_crash":
+        hb_now = check_worker_heartbeats("background-job-worker")
+        healthy = hb_now.get("healthy_workers") or []
+        if healthy:
+            sim_params["target_pod"] = healthy[0]
+
+    # 1. Introduce controlled failure and record tenant-owned incident.
+    sim_state = start_simulation(
+        target_service=target_service,
+        failure_type=sim_failure_type,
+        duration_seconds=body.duration_seconds,
+        params=sim_params,
+        session_factory=sf,
+    )
+    if body.scenario == "worker_crash" and sim_params.get("target_pod"):
+        expire_worker_heartbeat("background-job-worker", instance_id=sim_params["target_pod"])
+
+    inc_id = sim_state.get("incident_id")
+    if inc_id is not None:
+        db = sf()
+        try:
+            inc = db.get(IncidentRecord, inc_id)
+            if inc is not None:
+                inc.tenant_id = user.tenant_id
+                inc.failure_type = incident_failure_type
+                db.commit()
+        finally:
+            db.close()
+
+    logger.warning(
+        "Recovery Lab triggered by %s (tenant=%s scenario=%s incident_id=%s)",
+        user.email,
+        user.tenant_id,
+        body.scenario,
+        inc_id,
+    )
+
+    # 2. Run Self-Heal intelligence & safety pipeline (real telemetry only, never bypassing policies).
+    coord = RecoveryCoordinator(session_factory=sf)
+    if body.auto_recover and inc_id is not None:
+        outcome = run_autonomous_recovery(
+            incident_id=inc_id,
+            session_factory=sf,
+            coordinator=coord,
+        )
+    elif inc_id is not None:
+        dec = recommend_for_incident(
+            incident_id=inc_id,
+            session_factory=sf,
+            k8s_client=coord.k8s_client,
+            policy_config=coord.policy_config,
+        )
+        outcome = {
+            "incident_id": inc_id,
+            "decision_id": dec.id,
+            "status": "recommended",
+            "recommended_action": dec.recommended_action,
+            "safety_approved": dec.safety_approved,
+        }
+    else:
+        outcome = {"status": "simulation_started"}
+
+    return {
+        "scenario": body.scenario,
+        "simulation": sim_state,
+        "worker_heartbeats": check_worker_heartbeats("background-job-worker"),
+        "recovery_pipeline": outcome,
+    }
+
+
+@router.post("/api/lab/restore")
+def restore_lab_environment(user: DashboardUser = Depends(get_dashboard_user)):
+    from backend.failure_simulator.simulator import assert_simulation_allowed, clear_all_simulations
+
+    try:
+        assert_simulation_allowed()
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+    sf = _get_session_factory()
+    stopped = clear_all_simulations(session_factory=sf)
+    logger.info("Recovery Lab restored by %s (tenant=%s stopped=%s)", user.email, user.tenant_id, len(stopped))
+    return {"status": "restored", "stopped_simulations": stopped}

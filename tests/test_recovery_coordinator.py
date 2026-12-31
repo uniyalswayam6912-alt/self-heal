@@ -381,3 +381,38 @@ def test_grafana_uses_secret_and_coordinator_stays_single_replica():
 
     coord_dep = yaml.safe_load(Path("k8s/recovery/deployment.yaml").read_text())
     assert coord_dep["spec"]["replicas"] == 1
+
+
+def test_k8s_client_rewrites_localhost_kubeconfig_inside_container(monkeypatch):
+    from kubernetes import client as k8s_sdk_client
+    from kubernetes import config as k8s_sdk_config
+    from kubernetes.config.config_exception import ConfigException
+    from backend.recovery_coordinator.k8s_client import KubernetesRecoveryClient
+
+    monkeypatch.setenv("KUBECONFIG", "/tmp/test-kubeconfig")
+    monkeypatch.delenv("K8S_HOST_ALIAS", raising=False)
+    monkeypatch.setattr(k8s_sdk_config, "load_incluster_config", lambda: (_ for _ in ()).throw(ConfigException("not in cluster")))
+
+    def _fake_load_kube_config(config_file=None, client_configuration=None):
+        assert config_file == "/tmp/test-kubeconfig"
+        client_configuration.host = "https://127.0.0.1:59389"
+
+    monkeypatch.setattr(k8s_sdk_config, "load_kube_config", _fake_load_kube_config)
+    monkeypatch.setattr("os.path.exists", lambda p: p == "/.dockerenv")
+
+    captured = {}
+
+    class _FakeApiClient:
+        def __init__(self, configuration):
+            captured["host"] = configuration.host
+            captured["tls_server_name"] = getattr(configuration, "tls_server_name", None)
+
+    monkeypatch.setattr(k8s_sdk_client, "ApiClient", _FakeApiClient)
+    monkeypatch.setattr(k8s_sdk_client, "AppsV1Api", lambda api_client=None: ("apps", api_client))
+    monkeypatch.setattr(k8s_sdk_client, "CoreV1Api", lambda api_client=None: ("core", api_client))
+
+    k8s = KubernetesRecoveryClient(namespace="self-heal")
+    k8s._ensure_clients()
+
+    assert captured["host"] == "https://host.docker.internal:59389"
+    assert captured["tls_server_name"] == "localhost"

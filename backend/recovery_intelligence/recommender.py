@@ -270,9 +270,14 @@ def recommend_with_rules(
             evidence_fingerprint=fp,
         )
 
-    # 5. Worker crash / unresponsive process -> restart_deployment
+    # 5. Worker crash / unresponsive process -> restart_pod (for multi-replica worker) or restart_deployment
+    worker_hb = app.get("worker_heartbeats") or {}
+    stale_workers = worker_hb.get("stale_workers") or []
+    healthy_workers = worker_hb.get("healthy_workers") or []
+    worker_hb_unhealthy = app.get("worker_heartbeats_healthy") is False or bool(stale_workers)
     if (
         (replicas > 0 and ready_replicas < replicas)
+        or worker_hb_unhealthy
         or "crash" in logs_blob
         or "traceback" in logs_blob
         or "worker exited" in logs_blob
@@ -281,8 +286,7 @@ def recommend_with_rules(
     ):
         worker_pod_restart = (
             evidence.affected_service == "background-job-worker"
-            and replicas >= 2
-            and ready_replicas >= 1
+            and ((replicas >= 2 and ready_replicas >= 1) or len(healthy_workers) >= 1)
         )
         return RecoveryRecommendation(
             diagnosed_root_cause="worker_or_process_crash",
@@ -290,9 +294,10 @@ def recommend_with_rules(
             target_service=evidence.affected_service,
             requested_replicas=None,
             confidence=0.75,
-            reasoning="Unready replicas or crash/heartbeat signals indicate a stuck or crashed process.",
+            reasoning="Unready replicas, stale worker heartbeat, or crash signals indicate a stuck or crashed process.",
             supporting_evidence=[
-                f"ready={ready_replicas}/{replicas}" if replicas else "crash/heartbeat log signals",
+                f"ready={ready_replicas}/{replicas}" if replicas else "worker heartbeat/crash signals",
+                f"stale_workers={len(stale_workers)}",
                 f"job_failure_rate={job_fail}",
             ],
             recommender_source=source,

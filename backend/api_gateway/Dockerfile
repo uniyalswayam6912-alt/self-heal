@@ -11,6 +11,7 @@ COPY backend/failure_simulator/ ./backend/failure_simulator/
 COPY backend/recovery_coordinator/ ./backend/recovery_coordinator/
 COPY backend/recovery_intelligence/ ./backend/recovery_intelligence/
 COPY backend/dashboard/ ./backend/dashboard/
+COPY backend/auth_service/ ./backend/auth_service/
 COPY alembic.ini ./alembic.ini
 COPY migrations/ ./migrations/
 

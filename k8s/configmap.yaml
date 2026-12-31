@@ -5,7 +5,9 @@ metadata:
   namespace: self-heal
 data:
   APP_ENV: "development"
-  FAILURE_SIMULATION_ENABLED: "false"
+  FAILURE_SIMULATION_ENABLED: "true"
+  AUTONOMY_ENABLED: "true"
+  AUTONOMOUS_ENABLED_PAIRS: "worker_or_process_crash:restart_pod:background-job-worker"
   AUTO_CREATE_TABLES: "false"
   KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
   REDIS_URL: "redis://redis:6379/0"

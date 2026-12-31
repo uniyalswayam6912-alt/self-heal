@@ -20,10 +20,31 @@ class KubernetesRecoveryClient:
             return
         try:
             config.load_incluster_config()
+            self._apps_v1 = client.AppsV1Api()
+            self._core_v1 = client.CoreV1Api()
+            return
         except ConfigException:
-            config.load_kube_config()
-        self._apps_v1 = client.AppsV1Api()
-        self._core_v1 = client.CoreV1Api()
+            pass
+
+        kubeconfig_path = (os.getenv("KUBECONFIG") or "").strip() or None
+        cfg = client.Configuration()
+        config.load_kube_config(config_file=kubeconfig_path, client_configuration=cfg)
+
+        # When running inside a Docker container on Docker Desktop, 127.0.0.1/localhost
+        # in host kubeconfig refers to the container loopback rather than the host Kind port.
+        in_container = os.path.exists("/.dockerenv")
+        host_alias = os.getenv("K8S_HOST_ALIAS", "host.docker.internal").strip()
+        if in_container and cfg.host and host_alias:
+            for local_prefix in ("https://127.0.0.1:", "https://localhost:"):
+                if cfg.host.startswith(local_prefix):
+                    cfg.host = cfg.host.replace(local_prefix, f"https://{host_alias}:", 1)
+                    if not getattr(cfg, "tls_server_name", None):
+                        cfg.tls_server_name = "localhost"
+                    break
+
+        api_client = client.ApiClient(cfg)
+        self._apps_v1 = client.AppsV1Api(api_client)
+        self._core_v1 = client.CoreV1Api(api_client)
 
     def restart_deployment(self, deployment_name: str) -> str:
         self._ensure_clients()
@@ -95,7 +116,10 @@ class KubernetesRecoveryClient:
             return True
 
         def _is_currently_unhealthy(pod) -> bool:
-            pod_name = getattr(getattr(pod, "metadata", None), "name", "")
+            meta = getattr(pod, "metadata", None)
+            pod_name = getattr(meta, "name", "")
+            pod_uid = getattr(meta, "uid", "")
+            pod_ip = getattr(getattr(pod, "status", None), "pod_ip", "")
             statuses = getattr(getattr(pod, "status", None), "container_statuses", None) or []
             unready = any(not getattr(cs, "ready", True) for cs in statuses)
             waiting_bad = any(
@@ -107,7 +131,7 @@ class KubernetesRecoveryClient:
                 getattr(getattr(getattr(cs, "state", None), "terminated", None), "exit_code", 0) not in (0, None)
                 for cs in statuses
             )
-            stale_hb = pod_name in stale_set
+            stale_hb = bool({pod_name, pod_uid, pod_ip} & stale_set - {""})
             # Historical restart_count > 0 alone is NEVER treated as current failure.
             return unready or waiting_bad or terminated_bad or stale_hb
 
@@ -115,6 +139,10 @@ class KubernetesRecoveryClient:
         unhealthy_candidates = [p for p in owned_pods if _is_currently_unhealthy(p)]
 
         if not unhealthy_candidates:
+            if stale_set:
+                raise RuntimeError(
+                    f"Stale worker instance(s) {sorted(stale_set)} do not match any Kubernetes pod in {self.namespace}/{deployment_name}; refusing to delete a healthy pod"
+                )
             raise RuntimeError(
                 f"No confirmed unhealthy pod found for {deployment_name}; refusing to delete a healthy pod"
             )

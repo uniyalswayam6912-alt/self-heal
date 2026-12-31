@@ -51,6 +51,19 @@ def check_redis() -> str:
                 pass
 
 
+def get_worker_instance_id(instance_id: str | None = None) -> str:
+    if instance_id and instance_id.strip():
+        return instance_id.strip()
+    pod_name = (os.getenv("POD_NAME") or "").strip()
+    if pod_name:
+        return pod_name
+    host = (os.getenv("HOSTNAME") or "").strip()
+    if host:
+        return host
+    import socket
+    return f"{socket.gethostname()}-{os.getpid()}"
+
+
 def record_worker_heartbeat(
     worker_name: str,
     ttl_seconds: int = 30,
@@ -59,7 +72,7 @@ def record_worker_heartbeat(
     redis_url = os.getenv("REDIS_URL", "").strip()
     if not redis_url:
         return
-    inst = (instance_id or os.getenv("HOSTNAME") or f"pid-{os.getpid()}").strip()
+    inst = get_worker_instance_id(instance_id)
     now_ts = time.time()
     client = None
     try:
@@ -81,7 +94,7 @@ def remove_worker_heartbeat(worker_name: str, instance_id: str | None = None) ->
     redis_url = os.getenv("REDIS_URL", "").strip()
     if not redis_url:
         return
-    inst = (instance_id or os.getenv("HOSTNAME") or f"pid-{os.getpid()}").strip()
+    inst = get_worker_instance_id(instance_id)
     client = None
     try:
         client = redis.from_url(redis_url, socket_connect_timeout=2, socket_timeout=2, decode_responses=True)
@@ -89,6 +102,26 @@ def remove_worker_heartbeat(worker_name: str, instance_id: str | None = None) ->
         client.delete(f"{WORKER_HEARTBEAT_PREFIX}{worker_name}:{inst}")
     except Exception:
         logger.debug("Failed to remove worker heartbeat for %s:%s", worker_name, inst, exc_info=True)
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+
+def expire_worker_heartbeat(worker_name: str, instance_id: str | None = None) -> None:
+    """Delete the TTL key while keeping instance registered so it is immediately detected as stale."""
+    redis_url = os.getenv("REDIS_URL", "").strip()
+    if not redis_url:
+        return
+    inst = get_worker_instance_id(instance_id)
+    client = None
+    try:
+        client = redis.from_url(redis_url, socket_connect_timeout=2, socket_timeout=2, decode_responses=True)
+        client.delete(f"{WORKER_HEARTBEAT_PREFIX}{worker_name}:{inst}")
+    except Exception:
+        logger.debug("Failed to expire worker heartbeat for %s:%s", worker_name, inst, exc_info=True)
     finally:
         if client is not None:
             try:

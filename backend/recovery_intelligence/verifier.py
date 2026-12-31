@@ -119,6 +119,12 @@ def verify_application_outcome(
         if not ok:
             failures.append("worker_heartbeats_unhealthy")
 
+    if "canary_job_completed" in app:
+        ok = bool(app["canary_job_completed"])
+        checks["canary_job_completed"] = ok
+        if not ok:
+            failures.append("canary_job_not_completed")
+
     if not pod_ready or failures:
         return ApplicationOutcome(
             verified=False,

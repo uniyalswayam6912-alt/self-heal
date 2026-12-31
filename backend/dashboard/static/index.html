@@ -3,157 +3,184 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Self-Heal Operations Dashboard</title>
+  <title>Self-Heal Control Plane</title>
   <style>
-    :root { --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #f8fafc; --muted: #94a3b8; --ok: #22c55e; --warn: #f59e0b; --err: #ef4444; --accent: #38bdf8; }
+    :root {
+      --bg: #070b14; --panel: #0e1628; --panel-2: #131f38; --border: #1e2d4d;
+      --text: #f1f5f9; --muted: #8b9ec2; --ok: #22c55e; --warn: #f59e0b;
+      --err: #ef4444; --accent: #38bdf8;
+    }
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
-    header { display: flex; justify-content: space-between; align-items: center; padding: 14px 24px; background: var(--card); border-bottom: 1px solid var(--border); }
-    h1 { margin: 0; font-size: 1.2rem; }
-    main { max-width: 1280px; margin: 20px auto; padding: 0 16px; display: grid; gap: 18px; }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
-    .stat { background: #0f172a; border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
-    .stat .label { color: var(--muted); font-size: 0.8rem; }
-    .stat .val { font-size: 1.4rem; font-weight: 700; margin-top: 4px; }
-    table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
-    th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
-    th { color: var(--muted); font-weight: 600; }
-    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; }
-    .ok { background: rgba(34,197,94,.2); color: var(--ok); }
-    .warn { background: rgba(245,158,11,.2); color: var(--warn); }
-    .err { background: rgba(239,68,68,.2); color: var(--err); }
-    button { background: var(--accent); color: #0f172a; border: none; padding: 6px 12px; border-radius: 6px; font-weight: 600; cursor: pointer; margin-right: 4px; }
+    body { margin: 0; font-family: Inter, system-ui, -apple-system, sans-serif; background: radial-gradient(circle at top right, #0f1b33, var(--bg) 60%); color: var(--text); min-height: 100vh; }
+    header { display: flex; justify-content: space-between; align-items: center; padding: 14px 24px; background: rgba(14,22,40,.92); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 10; backdrop-filter: blur(8px); }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 10px var(--ok); }
+    h1 { margin: 0; font-size: 1.05rem; letter-spacing: .04em; text-transform: uppercase; }
+    h2 { margin: 0 0 12px 0; font-size: 0.95rem; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+    .layout { display: grid; grid-template-columns: 220px 1fr; min-height: calc(100vh - 53px); }
+    aside { background: rgba(14,22,40,.7); border-right: 1px solid var(--border); padding: 14px 10px; display: flex; flex-direction: column; gap: 4px; }
+    .nav-btn { text-align: left; background: transparent; color: var(--muted); border: 1px solid transparent; padding: 9px 12px; border-radius: 8px; font-size: 0.86rem; font-weight: 500; cursor: pointer; }
+    .nav-btn:hover { background: var(--panel-2); color: var(--text); }
+    .nav-btn.active { background: rgba(56,189,248,.12); color: var(--accent); border-color: rgba(56,189,248,.35); font-weight: 600; }
+    main { padding: 20px 24px; max-width: 1400px; width: 100%; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 18px; margin-bottom: 18px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; }
+    .svc-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
+    .stat, .svc-card { background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+    .stat .label { color: var(--muted); font-size: 0.75rem; text-transform: uppercase; letter-spacing: .04em; }
+    .stat .val { font-size: 1.5rem; font-weight: 700; margin-top: 6px; }
+    .svc-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+    .svc-metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; font-size: 0.78rem; color: var(--muted); }
+    .svc-metrics strong { display: block; color: var(--text); font-size: 0.92rem; margin-top: 2px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; font-size: 0.76rem; text-transform: uppercase; letter-spacing: .04em; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.72rem; font-weight: 600; text-transform: uppercase; }
+    .ok { background: rgba(34,197,94,.16); color: var(--ok); border: 1px solid rgba(34,197,94,.3); }
+    .warn { background: rgba(245,158,11,.16); color: var(--warn); border: 1px solid rgba(245,158,11,.3); }
+    .err { background: rgba(239,68,68,.16); color: var(--err); border: 1px solid rgba(239,68,68,.3); }
+    button { background: var(--accent); color: #061224; border: none; padding: 7px 13px; border-radius: 7px; font-weight: 600; cursor: pointer; margin-right: 6px; font-size: 0.82rem; }
     button.danger { background: var(--err); color: #fff; }
-    button.secondary { background: var(--border); color: var(--text); }
-    input, select { background: #0f172a; color: var(--text); border: 1px solid var(--border); padding: 6px 10px; border-radius: 6px; }
-    .empty, .error-banner { padding: 12px; border-radius: 8px; font-size: 0.9rem; }
-    .empty { color: var(--muted); background: #0f172a; }
-    .error-banner { color: #fecaca; background: rgba(239,68,68,.15); border: 1px solid var(--err); }
-    .hidden { display: none; }
-    pre { white-space: pre-wrap; font-size: 0.78rem; background: #0f172a; padding: 10px; border-radius: 6px; max-height: 220px; overflow: auto; }
+    button.secondary { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); }
+    input, select { background: var(--bg); color: var(--text); border: 1px solid var(--border); padding: 8px 10px; border-radius: 7px; font-size: 0.85rem; }
+    .empty, .error-banner { padding: 14px; border-radius: 8px; font-size: 0.88rem; }
+    .empty { color: var(--muted); background: var(--bg); border: 1px dashed var(--border); }
+    .error-banner { color: #fecaca; background: rgba(239,68,68,.15); border: 1px solid var(--err); margin-bottom: 14px; }
+    .hidden { display: none !important; }
+    pre { white-space: pre-wrap; font-size: 0.78rem; background: var(--bg); border: 1px solid var(--border); padding: 12px; border-radius: 8px; max-height: 320px; overflow: auto; }
+    @media (max-width: 820px) { .layout { grid-template-columns: 1fr; } aside { flex-direction: row; overflow-x: auto; border-right: none; border-bottom: 1px solid var(--border); } }
   </style>
 </head>
 <body>
   <header>
-    <h1>Self-Heal Operations Dashboard</h1>
+    <div class="brand"><span class="dot"></span><h1>Self-Heal Control Plane</h1></div>
     <div id="user-bar" class="hidden">
-      <span id="user-info" style="color:var(--muted);margin-right:12px;"></span>
+      <span id="user-info" style="color:var(--muted);margin-right:12px;font-size:0.85rem;"></span>
       <button class="secondary" onclick="refreshAll()">Refresh</button>
       <button class="danger" onclick="logout()">Sign Out</button>
     </div>
   </header>
 
-  <main>
-    <section id="login-card" class="card">
-      <h2>Sign In</h2>
-      <p style="color:var(--muted)">Authenticate with your Self-Heal account (JWT) to view live telemetry and manage recovery.</p>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-        <input id="email" type="email" placeholder="Email" />
-        <input id="password" type="password" placeholder="Password" />
-        <input id="tenant" type="text" placeholder="Tenant ID (default)" value="default" />
-        <button onclick="login()">Sign In</button>
-      </div>
-      <div id="login-error" class="error-banner hidden" style="margin-top:10px;"></div>
-    </section>
+  <section id="login-card" class="card" style="max-width:540px;margin:60px auto;">
+    <h2>Operator Sign In</h2>
+    <p style="color:var(--muted);font-size:0.88rem;">Sign in with a verified Self-Heal operator account (JWT with server-assigned tenant membership).</p>
+    <div style="display:grid;gap:10px;">
+      <input id="email" type="email" placeholder="Operator Email" />
+      <input id="password" type="password" placeholder="Password" />
+      <div><button onclick="login()">Sign In</button></div>
+    </div>
+    <div id="login-error" class="error-banner hidden" style="margin-top:12px;"></div>
+  </section>
 
-    <div id="app" class="hidden" style="display:grid;gap:18px;">
+  <div id="app" class="layout hidden">
+    <aside id="nav">
+      <button class="nav-btn active" data-tab="overview" onclick="switchTab('overview')">Overview</button>
+      <button class="nav-btn" data-tab="services" onclick="switchTab('services')">Services</button>
+      <button class="nav-btn" data-tab="incidents" onclick="switchTab('incidents')">Incidents</button>
+      <button class="nav-btn" data-tab="intelligence" onclick="switchTab('intelligence')">Recovery Intelligence</button>
+      <button class="nav-btn" data-tab="history" onclick="switchTab('history')">Recovery History</button>
+      <button class="nav-btn" data-tab="escalations" onclick="switchTab('escalations')">Escalations</button>
+      <button class="nav-btn" data-tab="policies" onclick="switchTab('policies')">Autonomy Policies</button>
+      <button class="nav-btn" data-tab="lab" onclick="switchTab('lab')">Recovery Lab</button>
+    </aside>
+
+    <main>
       <div id="global-error" class="error-banner hidden"></div>
 
-      <section class="card">
-        <h2>Platform KPIs</h2>
-        <div id="kpi-grid" class="grid"><div class="empty">Loading KPIs...</div></div>
-      </section>
-
-      <section class="card">
-        <h2>Live Business Services &amp; Telemetry</h2>
-        <div id="services-container"><div class="empty">Loading service health...</div></div>
-      </section>
-
-      <section class="card">
-        <h2>Incidents &amp; AI/ML Anomaly Findings</h2>
-        <div id="incidents-container"><div class="empty">Loading incidents...</div></div>
-      </section>
-
-      <section class="card">
-        <h2>AI/ML Recovery Decisions &amp; Approvals</h2>
-        <div id="decisions-container"><div class="empty">Loading decisions...</div></div>
-      </section>
-
-      <section class="card">
-        <h2>Escalations</h2>
-        <div id="escalations-container"><div class="empty">Loading escalations...</div></div>
-      </section>
-
-      <section class="card">
-        <h2>Autonomy Policy (Server-Enforced Bounds)</h2>
-        <div id="policy-container" style="display:grid;gap:10px;">
-          <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;">
-            <label><input id="pol-autonomy" type="checkbox" /> Autonomy Enabled</label>
-            <label><input id="pol-kill" type="checkbox" /> Kill Switch</label>
-            <label>Cooldown (30–3600s): <input id="pol-cooldown" type="number" min="30" max="3600" value="60" style="width:80px" /></label>
-            <label>Max Retries (1–2): <input id="pol-retries" type="number" min="1" max="2" value="2" style="width:65px" /></label>
-            <label>Max Replicas (1–5): <input id="pol-replicas" type="number" min="1" max="5" value="5" style="width:65px" /></label>
-          </div>
-          <div>
-            <label>Enabled Pairs (comma-separated <code>fault:action:target</code>):<br />
-              <input id="pol-pairs" type="text" style="width:100%;max-width:650px" placeholder="worker_or_process_crash:restart_deployment:background-job-worker" />
-            </label>
-          </div>
-          <div><button onclick="savePolicy()">Save Policy</button> <span id="pol-msg" style="color:var(--muted)"></span></div>
+      <section id="tab-overview" class="tab-view">
+        <div class="card">
+          <h2>System Health &amp; KPIs</h2>
+          <div id="kpi-grid" class="grid"><div class="empty">Loading telemetry...</div></div>
+        </div>
+        <div class="card">
+          <h2>Microservices Matrix</h2>
+          <div id="overview-services" class="svc-grid"><div class="empty">Loading services...</div></div>
         </div>
       </section>
-    </div>
-  </main>
+
+      <section id="tab-services" class="tab-view hidden">
+        <div class="card">
+          <h2>All Six Business Services — Health &amp; Prometheus Metrics</h2>
+          <div id="services-container"><div class="empty">Loading service metrics...</div></div>
+        </div>
+      </section>
+
+      <section id="tab-incidents" class="tab-view hidden">
+        <div class="card">
+          <h2>Incidents &amp; ML Anomaly Findings</h2>
+          <div id="incidents-container"><div class="empty">Loading incidents...</div></div>
+        </div>
+      </section>
+
+      <section id="tab-intelligence" class="tab-view hidden">
+        <div class="card">
+          <h2>AI/ML Diagnoses, Safety Decisions &amp; Operator Approvals</h2>
+          <div id="decisions-container"><div class="empty">Loading recovery decisions...</div></div>
+        </div>
+      </section>
+
+      <section id="tab-history" class="tab-view hidden">
+        <div class="card">
+          <h2>Recovery Execution &amp; Application Verification History</h2>
+          <div id="history-container"><div class="empty">Loading recovery history...</div></div>
+        </div>
+      </section>
+
+      <section id="tab-escalations" class="tab-view hidden">
+        <div class="card">
+          <h2>Escalations &amp; Ownership</h2>
+          <div id="escalations-container"><div class="empty">Loading escalations...</div></div>
+        </div>
+      </section>
+
+      <section id="tab-policies" class="tab-view hidden">
+        <div class="card">
+          <h2>Autonomy Policy Controls (Server-Enforced Bounds)</h2>
+          <div style="display:grid;gap:12px;max-width:680px;">
+            <label><input id="pol-autonomy" type="checkbox" /> Enable Autonomy (constrained to server-approved pairs)</label>
+            <label><input id="pol-kill" type="checkbox" /> <strong>Emergency Kill Switch</strong> (halt all autonomous and manual recovery)</label>
+            <div style="display:flex;gap:12px;flex-wrap:wrap;">
+              <label>Cooldown (s): <input id="pol-cooldown" type="number" min="30" max="3600" value="60" style="width:95px" /></label>
+              <label>Max Retries: <input id="pol-retries" type="number" min="1" max="2" value="2" style="width:75px" /></label>
+              <label>Max Replicas: <input id="pol-replicas" type="number" min="1" max="5" value="5" style="width:75px" /></label>
+            </div>
+            <label>Enabled Pairs (comma-separated <code>fault:action:target</code>):<br />
+              <input id="pol-pairs" type="text" style="width:100%;margin-top:6px;" placeholder="worker_or_process_crash:restart_pod:background-job-worker" />
+            </label>
+            <div><button onclick="savePolicy()">Save Policy</button> <span id="pol-msg" style="color:var(--muted)"></span></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-lab" class="tab-view hidden">
+        <div class="card">
+          <h2>Recovery Lab — Controlled Failure &amp; Recovery Showcase</h2>
+          <p style="color:var(--muted);font-size:0.86rem;">Triggers controlled failures in test/development environments only. Every action passes through real evidence collection, ML anomaly detection, AI/rule diagnosis, deterministic safety validation, and application verification.</p>
+          <div id="lab-status" style="margin-bottom:14px;"><div class="empty">Loading Recovery Lab status...</div></div>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px;">
+            <select id="lab-scenario">
+              <option value="worker_crash">Worker Crash (background-job-worker)</option>
+              <option value="api_gateway_http_500">API Gateway HTTP 500</option>
+              <option value="api_gateway_latency">API Gateway High Latency</option>
+              <option value="kafka_lag">Kafka Consumer Interruption / Lag</option>
+              <option value="postgres_failure">PostgreSQL Connection Failure (Always Escalates)</option>
+              <option value="integration_rate_limit">Integration Service 429 (Always Escalates)</option>
+            </select>
+            <input id="lab-duration" type="number" min="5" max="120" value="20" style="width:90px" title="Duration (seconds)" />
+            <label style="font-size:0.85rem;"><input id="lab-auto" type="checkbox" checked /> Run Autonomous/Triage Pipeline</label>
+            <button onclick="triggerLab()">Trigger Failure &amp; Observe</button>
+            <button class="secondary" onclick="restoreLab()">Restore Environment</button>
+          </div>
+          <pre id="lab-output">Trigger a scenario to inspect the real detection, evidence, ML finding, safety decision, and recovery outcome.</pre>
+        </div>
+      </section>
+    </main>
+  </div>
 
   <script>
     let TOKEN = sessionStorage.getItem("sh_token") || "";
-    let TENANT = sessionStorage.getItem("sh_tenant") || "default";
     let AUTH_TOKENS = {};
-
-    function hdrs() {
-      return { "Authorization": "Bearer " + TOKEN, "X-Tenant-ID": TENANT, "Content-Type": "application/json" };
-    }
-
-    async function api(path, opts = {}) {
-      const res = await fetch(path, { ...opts, headers: { ...hdrs(), ...(opts.headers || {}) } });
-      if (res.status === 401) { logout(); throw new Error("Session expired"); }
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.detail || "Request failed (" + res.status + ")");
-      return data;
-    }
-
-    async function login() {
-      const err = document.getElementById("login-error");
-      err.classList.add("hidden");
-      try {
-        const email = document.getElementById("email").value;
-        const password = document.getElementById("password").value;
-        TENANT = document.getElementById("tenant").value.trim() || "default";
-        const res = await fetch("/auth/login", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ email, password })
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || "Login failed");
-        TOKEN = data.access_token;
-        sessionStorage.setItem("sh_token", TOKEN);
-        sessionStorage.setItem("sh_tenant", TENANT);
-        initApp();
-      } catch (e) {
-        err.textContent = e.message;
-        err.classList.remove("hidden");
-      }
-    }
-
-    function logout() {
-      TOKEN = "";
-      sessionStorage.removeItem("sh_token");
-      document.getElementById("app").classList.add("hidden");
-      document.getElementById("user-bar").classList.add("hidden");
-      document.getElementById("login-card").classList.remove("hidden");
-    }
+    let ACTIVE_TAB = "overview";
 
     function el(tag, attrs = {}, children = []) {
       const node = document.createElement(tag);
@@ -172,39 +199,91 @@
 
     function badge(val) {
       const v = String(val || "unknown").toLowerCase();
-      const cls = ["ready", "healthy", "resolved", "passed", "success", "approved"].includes(v)
+      const cls = ["ready", "healthy", "resolved", "passed", "success", "approved", "autonomous_executed"].includes(v)
         ? "badge ok"
-        : (["open", "recovering", "acknowledged", "pending", "inconclusive"].includes(v) ? "badge warn" : "badge err");
+        : (["open", "recovering", "acknowledged", "pending", "inconclusive", "degraded", "starting"].includes(v) ? "badge warn" : "badge err");
       return el("span", { className: cls }, v);
     }
 
     function mkTable(headers, rows) {
-      const thead = el("thead", {}, el("tr", {}, headers.map(h => el("th", {}, h))));
-      const tbody = el("tbody", {}, rows);
-      return el("table", {}, [thead, tbody]);
+      return el("table", {}, [
+        el("thead", {}, el("tr", {}, headers.map(h => el("th", {}, h)))),
+        el("tbody", {}, rows),
+      ]);
     }
 
     function mount(id, node) {
-      const container = document.getElementById(id);
-      container.replaceChildren(node);
+      document.getElementById(id).replaceChildren(node);
+    }
+
+    function switchTab(tab) {
+      ACTIVE_TAB = tab;
+      document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
+      document.querySelectorAll(".tab-view").forEach(s => s.classList.toggle("hidden", s.id !== "tab-" + tab));
+    }
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, {
+        ...opts,
+        headers: { "Authorization": "Bearer " + TOKEN, "Content-Type": "application/json", ...(opts.headers || {}) },
+      });
+      if (res.status === 401) { logout(); throw new Error("Session expired"); }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || "Request failed (" + res.status + ")");
+      return data;
+    }
+
+    async function login() {
+      const err = document.getElementById("login-error");
+      err.classList.add("hidden");
+      try {
+        const email = document.getElementById("email").value;
+        const password = document.getElementById("password").value;
+        const res = await fetch("/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email, password }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Login failed");
+        TOKEN = data.access_token;
+        sessionStorage.setItem("sh_token", TOKEN);
+        initApp();
+      } catch (e) {
+        err.textContent = e.message;
+        err.classList.remove("hidden");
+      }
+    }
+
+    function logout() {
+      TOKEN = "";
+      sessionStorage.removeItem("sh_token");
+      document.getElementById("app").classList.add("hidden");
+      document.getElementById("user-bar").classList.add("hidden");
+      document.getElementById("login-card").classList.remove("hidden");
     }
 
     async function refreshAll() {
       const gErr = document.getElementById("global-error");
       gErr.classList.add("hidden");
       try {
-        const [ov, inc, dec, esc, pol] = await Promise.all([
+        const [ov, inc, dec, hist, esc, pol, lab] = await Promise.all([
           api("/dashboard/api/overview"),
           api("/dashboard/api/incidents"),
           api("/dashboard/api/decisions"),
+          api("/dashboard/api/history"),
           api("/dashboard/api/escalations"),
           api("/dashboard/api/policies"),
+          api("/dashboard/api/lab/status"),
         ]);
+        document.getElementById("user-info").textContent = "Tenant: " + ov.tenant_id;
         renderOverview(ov);
         renderIncidents(inc.incidents || []);
         renderDecisions(dec.decisions || []);
+        renderHistory(hist.history || []);
         renderEscalations(esc.escalations || []);
         renderPolicy(pol);
+        renderLabStatus(lab);
       } catch (e) {
         gErr.textContent = e.message;
         gErr.classList.remove("hidden");
@@ -218,13 +297,26 @@
         ["Resolved Incidents", s.resolved_incidents ?? 0],
         ["Failed Incidents", s.failed_incidents ?? 0],
         ["Open Escalations", s.open_escalations ?? 0],
-        ["Recovery Success Rate", s.recovery_success_rate != null ? (s.recovery_success_rate * 100).toFixed(1) + "%" : "N/A"],
-        ["Median Detection (ms)", s.median_detection_ms != null ? s.median_detection_ms : "N/A"],
+        ["Success Rate", s.recovery_success_rate != null ? (s.recovery_success_rate * 100).toFixed(1) + "%" : "N/A"],
+        ["Median Detect (ms)", s.median_detection_ms != null ? s.median_detection_ms : "N/A"],
         ["Avg Recovery (s)", s.avg_recovery_seconds != null ? s.avg_recovery_seconds : "N/A"],
       ];
       document.getElementById("kpi-grid").replaceChildren(
         ...kpis.map(([l, v]) => el("div", { className: "stat" }, [el("div", { className: "label" }, l), el("div", { className: "val" }, String(v))]))
       );
+
+      const cards = (ov.services || []).map(svc => {
+        const m = svc.metrics || {};
+        return el("div", { className: "svc-card" }, [
+          el("div", { className: "svc-head" }, [el("strong", {}, svc.service), badge(svc.status)]),
+          el("div", { className: "svc-metrics" }, [
+            el("div", {}, ["CPU", el("strong", {}, m.cpu_percent != null ? Number(m.cpu_percent).toFixed(1) + "%" : "-")]),
+            el("div", {}, ["P95", el("strong", {}, m.p95_latency_seconds != null ? (Number(m.p95_latency_seconds) * 1000).toFixed(0) + "ms" : "-")]),
+            el("div", {}, ["Errors", el("strong", {}, m.http_error_rate != null ? (Number(m.http_error_rate) * 100).toFixed(2) + "%" : "-")]),
+          ]),
+        ]);
+      });
+      document.getElementById("overview-services").replaceChildren(...cards);
 
       const rows = (ov.services || []).map(svc => {
         const m = svc.metrics || {};
@@ -236,36 +328,38 @@
           el("td", {}, m.p95_latency_seconds != null ? (Number(m.p95_latency_seconds) * 1000).toFixed(1) + " ms" : "-"),
           el("td", {}, m.http_error_rate != null ? (Number(m.http_error_rate) * 100).toFixed(2) + "%" : "-"),
           el("td", {}, m.kafka_consumer_lag != null ? String(m.kafka_consumer_lag) : "-"),
+          el("td", {}, m.job_failure_rate != null ? Number(m.job_failure_rate).toFixed(4) : "-"),
+          el("td", {}, m.external_api_failure_rate != null ? Number(m.external_api_failure_rate).toFixed(4) : "-"),
         ]);
       });
-      mount("services-container", mkTable(["Service", "Status", "CPU", "Memory", "p95 Latency", "Error Rate", "Kafka Lag"], rows));
+      mount("services-container", mkTable(["Service", "Status", "CPU", "Memory", "p95 Latency", "Error Rate", "Kafka Lag", "Job Fail/s", "Ext API Fail/s"], rows));
     }
 
     function renderIncidents(list) {
-      if (!list.length) { mount("incidents-container", el("div", { className: "empty" }, "No incidents recorded.")); return; }
+      if (!list.length) { mount("incidents-container", el("div", { className: "empty" }, "No incidents recorded for this tenant.")); return; }
       const rows = list.map(i => el("tr", {}, [
-        el("td", {}, `#${Number(i.id)}`),
+        el("td", {}, "#" + Number(i.id)),
         el("td", {}, i.affected_service),
         el("td", {}, i.failure_type),
         el("td", {}, badge(i.severity)),
         el("td", {}, badge(i.status)),
         el("td", {}, (i.anomalies || []).map(a => `${a.detector}:${a.type} (${a.score})`).join(" | ") || "-"),
-        el("td", {}, (i.recovery_history || []).map(h => `#${Number(h.attempt)} ${h.action} -> ${h.outcome}`).join(" | ") || "-"),
+        el("td", {}, i.detected_at ? new Date(i.detected_at).toLocaleString() : "-"),
       ]));
-      mount("incidents-container", mkTable(["ID", "Service", "Type", "Severity", "Status", "AI/ML Anomalies", "Recovery History"], rows));
+      mount("incidents-container", mkTable(["ID", "Service", "Type", "Severity", "Status", "ML Findings", "Detected At"], rows));
     }
 
     function renderDecisions(list) {
       if (!list.length) { mount("decisions-container", el("div", { className: "empty" }, "No recovery decisions yet.")); return; }
       const rows = list.map(d => {
-        const ctrlChildren = [];
+        const ctrls = [];
         if (d.execution_status === "not_executed" && d.safety_approved && d.approval_status === "pending") {
-          ctrlChildren.push(el("button", { onClick: () => approveDec(d.id, d.recommendation_fingerprint) }, "Approve"));
-          ctrlChildren.push(el("button", { className: "danger", onClick: () => rejectDec(d.id) }, "Reject"));
+          ctrls.push(el("button", { onClick: () => approveDec(d.id, d.recommendation_fingerprint) }, "Approve"));
+          ctrls.push(el("button", { className: "danger", onClick: () => rejectDec(d.id) }, "Reject"));
         } else if (d.execution_status === "not_executed" && d.approval_status === "approved" && AUTH_TOKENS[d.id]) {
-          ctrlChildren.push(el("button", { onClick: () => execDec(d.id, d.recommendation_fingerprint) }, "Execute"));
+          ctrls.push(el("button", { onClick: () => execDec(d.id, d.recommendation_fingerprint) }, "Execute"));
         } else {
-          ctrlChildren.push("-");
+          ctrls.push("-");
         }
         return el("tr", {}, [
           el("td", {}, `#${Number(d.id)} (Inc #${Number(d.incident_id)})`),
@@ -274,10 +368,25 @@
           el("td", {}, el("code", {}, d.recommended_action)),
           el("td", {}, [badge(d.safety_approved ? "approved" : "rejected"), el("br"), el("small", {}, (d.safety_reasons || []).join("; "))]),
           el("td", {}, [badge(d.approval_status), " / ", badge(d.execution_status), " / ", badge(d.app_verification_status || "n/a")]),
-          el("td", {}, ctrlChildren),
+          el("td", {}, ctrls),
         ]);
       });
-      mount("decisions-container", mkTable(["ID", "Target", "Diagnosis", "Action", "Safety", "Approval / Exec / App Verify", "Controls"], rows));
+      mount("decisions-container", mkTable(["ID", "Target", "Diagnosis", "Action", "Safety", "Approval / Exec / Verify", "Controls"], rows));
+    }
+
+    function renderHistory(list) {
+      if (!list.length) { mount("history-container", el("div", { className: "empty" }, "No recovery executions recorded yet.")); return; }
+      const rows = list.map(h => el("tr", {}, [
+        el("td", {}, `#${Number(h.id)} (Inc #${Number(h.incident_id)})`),
+        el("td", {}, h.affected_service),
+        el("td", {}, `${h.action} (#${Number(h.attempt)})`),
+        el("td", {}, h.target || "-"),
+        el("td", {}, badge(h.outcome)),
+        el("td", {}, badge(h.verification_status || "n/a")),
+        el("td", {}, h.details || "-"),
+        el("td", {}, h.started_at ? new Date(h.started_at).toLocaleString() : "-"),
+      ]));
+      mount("history-container", mkTable(["ID", "Service", "Action", "Target", "Outcome", "App Verify", "Details", "Started"], rows));
     }
 
     function renderEscalations(list) {
@@ -314,6 +423,17 @@
       document.getElementById("pol-pairs").value = (p.enabled_pairs || []).join(", ");
     }
 
+    function renderLabStatus(lab) {
+      const hb = lab.worker_heartbeats || {};
+      const box = el("div", { className: "grid" }, [
+        el("div", { className: "stat" }, [el("div", { className: "label" }, "Environment"), el("div", { className: "val", style: "font-size:1.1rem" }, lab.app_env || "unknown")]),
+        el("div", { className: "stat" }, [el("div", { className: "label" }, "Simulation Allowed"), el("div", { className: "val", style: "font-size:1.1rem" }, badge(lab.simulation_allowed ? "ready" : "blocked"))]),
+        el("div", { className: "stat" }, [el("div", { className: "label" }, "Worker Heartbeat"), el("div", { className: "val", style: "font-size:1.1rem" }, badge(hb.status || "unknown"))]),
+        el("div", { className: "stat" }, [el("div", { className: "label" }, "Healthy Workers"), el("div", { className: "val", style: "font-size:1.1rem" }, String((hb.healthy_workers || []).length))]),
+      ]);
+      mount("lab-status", box);
+    }
+
     async function approveDec(id, fp) {
       const res = await api(`/dashboard/api/decisions/${id}/approve`, { method: "POST", body: JSON.stringify({ fingerprint: fp }) });
       AUTH_TOKENS[id] = res.authorization_token;
@@ -346,20 +466,43 @@
             cooldown_seconds: Number(document.getElementById("pol-cooldown").value),
             max_retries: Number(document.getElementById("pol-retries").value),
             max_replicas: Number(document.getElementById("pol-replicas").value),
-            enabled_pairs: pairs
-          })
+            enabled_pairs: pairs,
+          }),
         });
         msg.textContent = "Saved.";
         await refreshAll();
-      } catch (e) {
-        msg.textContent = "Error: " + e.message;
-      }
+      } catch (e) { msg.textContent = "Error: " + e.message; }
+    }
+
+    async function triggerLab() {
+      const out = document.getElementById("lab-output");
+      out.textContent = "Running controlled failure & recovery pipeline...";
+      try {
+        const res = await api("/dashboard/api/lab/trigger", {
+          method: "POST",
+          body: JSON.stringify({
+            scenario: document.getElementById("lab-scenario").value,
+            duration_seconds: Number(document.getElementById("lab-duration").value),
+            auto_recover: document.getElementById("lab-auto").checked,
+          }),
+        });
+        out.textContent = JSON.stringify(res, null, 2);
+        await refreshAll();
+      } catch (e) { out.textContent = "Error: " + e.message; }
+    }
+
+    async function restoreLab() {
+      const out = document.getElementById("lab-output");
+      try {
+        const res = await api("/dashboard/api/lab/restore", { method: "POST" });
+        out.textContent = JSON.stringify(res, null, 2);
+        await refreshAll();
+      } catch (e) { out.textContent = "Error: " + e.message; }
     }
 
     function initApp() {
       document.getElementById("login-card").classList.add("hidden");
       document.getElementById("user-bar").classList.remove("hidden");
-      document.getElementById("user-info").textContent = "Tenant: " + TENANT;
       document.getElementById("app").classList.remove("hidden");
       refreshAll();
     }

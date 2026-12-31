@@ -1,0 +1,24 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: self-heal
+
+resources:
+  - namespace.yaml
+  - configmap.yaml
+  - recovery/rbac.yaml
+  - infra/postgres.yaml
+  - infra/redis.yaml
+  - infra/kafka.yaml
+  - monitoring/prometheus-config.yaml
+  - monitoring/prometheus.yaml
+  - services/auth-service.yaml
+  - services/project-task-service.yaml
+  - services/background-job-service.yaml
+  - services/notification-service.yaml
+  - services/integration-service.yaml
+  - services/api-gateway.yaml
+  - recovery/deployment.yaml
+  # Optional internal debugging UI (not required by the unified Self-Heal dashboard):
+  # - monitoring/grafana.yaml
+  # Secret template (copy to secret.yaml and replace placeholders, or create via kubectl):
+  #   kubectl create secret generic self-heal-secrets -n self-heal --from-env-file=...
