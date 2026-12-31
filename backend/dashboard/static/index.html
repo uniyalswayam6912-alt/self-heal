@@ -3,207 +3,554 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Self-Heal Control Plane</title>
+  <title>Self-Heal — Autonomous Control Center</title>
   <style>
     :root {
-      --bg: #070b14; --panel: #0e1628; --panel-2: #131f38; --border: #1e2d4d;
-      --text: #f1f5f9; --muted: #8b9ec2; --ok: #22c55e; --warn: #f59e0b;
-      --err: #ef4444; --accent: #38bdf8;
+      --bg: #030814;
+      --bg-2: #071226;
+      --glass: rgba(11, 24, 48, 0.72);
+      --glass-2: rgba(15, 32, 62, 0.82);
+      --border: rgba(56, 189, 248, 0.16);
+      --border-strong: rgba(20, 184, 166, 0.36);
+      --text: #f1f5f9;
+      --muted: #8ea4c8;
+      --cyan: #06b6d4;
+      --teal: #14b8a6;
+      --green: #10b981;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --grad: linear-gradient(135deg, #0ea5e9 0%, #14b8a6 52%, #10b981 100%);
+      --grad-soft: linear-gradient(135deg, rgba(14,165,233,0.14), rgba(16,185,129,0.08));
+      --shadow: 0 18px 50px rgba(0, 0, 0, 0.45);
+      --radius: 14px;
     }
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: Inter, system-ui, -apple-system, sans-serif; background: radial-gradient(circle at top right, #0f1b33, var(--bg) 60%); color: var(--text); min-height: 100vh; }
-    header { display: flex; justify-content: space-between; align-items: center; padding: 14px 24px; background: rgba(14,22,40,.92); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 10; backdrop-filter: blur(8px); }
-    .brand { display: flex; align-items: center; gap: 10px; }
-    .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 10px var(--ok); }
-    h1 { margin: 0; font-size: 1.05rem; letter-spacing: .04em; text-transform: uppercase; }
-    h2 { margin: 0 0 12px 0; font-size: 0.95rem; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
-    .layout { display: grid; grid-template-columns: 220px 1fr; min-height: calc(100vh - 53px); }
-    aside { background: rgba(14,22,40,.7); border-right: 1px solid var(--border); padding: 14px 10px; display: flex; flex-direction: column; gap: 4px; }
-    .nav-btn { text-align: left; background: transparent; color: var(--muted); border: 1px solid transparent; padding: 9px 12px; border-radius: 8px; font-size: 0.86rem; font-weight: 500; cursor: pointer; }
-    .nav-btn:hover { background: var(--panel-2); color: var(--text); }
-    .nav-btn.active { background: rgba(56,189,248,.12); color: var(--accent); border-color: rgba(56,189,248,.35); font-weight: 600; }
-    main { padding: 20px 24px; max-width: 1400px; width: 100%; }
-    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 18px; margin-bottom: 18px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; }
-    .svc-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
-    .stat, .svc-card { background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
-    .stat .label { color: var(--muted); font-size: 0.75rem; text-transform: uppercase; letter-spacing: .04em; }
-    .stat .val { font-size: 1.5rem; font-weight: 700; margin-top: 6px; }
-    .svc-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
-    .svc-metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; font-size: 0.78rem; color: var(--muted); }
-    .svc-metrics strong { display: block; color: var(--text); font-size: 0.92rem; margin-top: 2px; }
-    table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
-    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
-    th { color: var(--muted); font-weight: 600; font-size: 0.76rem; text-transform: uppercase; letter-spacing: .04em; }
-    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.72rem; font-weight: 600; text-transform: uppercase; }
-    .ok { background: rgba(34,197,94,.16); color: var(--ok); border: 1px solid rgba(34,197,94,.3); }
-    .warn { background: rgba(245,158,11,.16); color: var(--warn); border: 1px solid rgba(245,158,11,.3); }
-    .err { background: rgba(239,68,68,.16); color: var(--err); border: 1px solid rgba(239,68,68,.3); }
-    button { background: var(--accent); color: #061224; border: none; padding: 7px 13px; border-radius: 7px; font-weight: 600; cursor: pointer; margin-right: 6px; font-size: 0.82rem; }
-    button.danger { background: var(--err); color: #fff; }
-    button.secondary { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); }
-    input, select { background: var(--bg); color: var(--text); border: 1px solid var(--border); padding: 8px 10px; border-radius: 7px; font-size: 0.85rem; }
-    .empty, .error-banner { padding: 14px; border-radius: 8px; font-size: 0.88rem; }
-    .empty { color: var(--muted); background: var(--bg); border: 1px dashed var(--border); }
-    .error-banner { color: #fecaca; background: rgba(239,68,68,.15); border: 1px solid var(--err); margin-bottom: 14px; }
+    body {
+      margin: 0;
+      font-family: Inter, "Segoe UI", system-ui, -apple-system, sans-serif;
+      background:
+        radial-gradient(900px 520px at 8% -8%, rgba(6,182,212,0.18), transparent 60%),
+        radial-gradient(760px 460px at 94% 12%, rgba(16,185,129,0.13), transparent 55%),
+        radial-gradient(1000px 600px at 50% 108%, rgba(14,165,233,0.12), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      line-height: 1.45;
+    }
     .hidden { display: none !important; }
-    pre { white-space: pre-wrap; font-size: 0.78rem; background: var(--bg); border: 1px solid var(--border); padding: 12px; border-radius: 8px; max-height: 320px; overflow: auto; }
-    @media (max-width: 820px) { .layout { grid-template-columns: 1fr; } aside { flex-direction: row; overflow-x: auto; border-right: none; border-bottom: 1px solid var(--border); } }
+    a { color: #38bdf8; text-decoration: none; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.8em; background: rgba(3,8,20,0.75); padding: 2px 6px; border-radius: 5px; border: 1px solid var(--border); color: #7dd3fc; }
+
+    /* ---------- Landing / Login ---------- */
+    .landing-wrap {
+      min-height: 100vh;
+      display: grid;
+      grid-template-columns: 1.25fr 0.85fr;
+      gap: 48px;
+      align-items: center;
+      max-width: 1220px;
+      margin: 0 auto;
+      padding: 40px 28px;
+    }
+    .brand-hero { display: flex; align-items: center; gap: 16px; margin-bottom: 26px; }
+    .brand-title { font-size: 2.35rem; font-weight: 800; letter-spacing: -0.02em; line-height: 1.05; }
+    .brand-title span { background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
+    .brand-tag { color: var(--muted); font-size: 0.92rem; letter-spacing: 0.08em; margin-top: 4px; }
+    .accent-bar { width: 52px; height: 3px; border-radius: 99px; background: var(--grad); margin: 18px 0 22px; }
+    .hero-h1 { font-size: clamp(1.95rem, 3.2vw, 2.75rem); font-weight: 800; margin: 0 0 14px; letter-spacing: -0.02em; }
+    .hero-h1 span { color: #22d3a6; }
+    .hero-desc { color: #b6c6df; font-size: 1.02rem; max-width: 540px; margin: 0 0 30px; }
+    .feat-grid { display: grid; grid-template-columns: repeat(4, minmax(110px, 1fr)); gap: 14px; }
+    .feat-item {
+      background: rgba(11,24,48,0.52);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 12px;
+      text-align: center;
+      backdrop-filter: blur(10px);
+    }
+    .feat-item svg { width: 22px; height: 22px; color: var(--teal); margin-bottom: 6px; }
+    .feat-item div { font-size: 0.8rem; color: #dbeafe; font-weight: 500; }
+
+    .login-card {
+      background: var(--glass);
+      border: 1px solid rgba(56,189,248,0.28);
+      border-radius: 18px;
+      padding: 32px 28px;
+      box-shadow: var(--shadow), 0 0 42px rgba(6,182,212,0.09);
+      backdrop-filter: blur(16px);
+    }
+    .login-card h2 { margin: 8px 0 4px; font-size: 1.45rem; text-align: center; color: var(--text); text-transform: none; letter-spacing: 0; }
+    .login-sub { text-align: center; color: var(--muted); font-size: 0.86rem; margin: 0 0 22px; }
+    .field { position: relative; margin-bottom: 12px; }
+    .field input { width: 100%; padding: 12px 40px 12px 14px; background: rgba(3,8,20,0.72); border: 1px solid var(--border); border-radius: 10px; color: var(--text); font-size: 0.92rem; }
+    .field input:focus { outline: none; border-color: var(--cyan); box-shadow: 0 0 0 3px rgba(6,182,212,0.16); }
+    .pwd-toggle { position: absolute; right: 10px; top: 50%; transform: translateY(-50%); background: transparent; border: none; color: var(--muted); padding: 4px; margin: 0; cursor: pointer; font-size: 0.78rem; }
+    .btn-primary {
+      width: 100%; padding: 12px 16px; border: none; border-radius: 10px;
+      background: var(--grad); color: #04121f; font-weight: 700; font-size: 0.95rem;
+      cursor: pointer; transition: transform .12s ease, opacity .12s ease;
+    }
+    .btn-primary:hover { opacity: 0.93; transform: translateY(-1px); }
+    .status-pill { display: flex; align-items: center; justify-content: center; gap: 8px; margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border); font-size: 0.82rem; color: var(--muted); }
+    .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+    .dot.ok { background: var(--ok); box-shadow: 0 0 10px var(--ok); }
+    .dot.warn { background: var(--warn); box-shadow: 0 0 10px var(--warn); }
+    .dot.err { background: var(--err); box-shadow: 0 0 10px var(--err); }
+    .dot.muted { background: #64748b; }
+
+    /* ---------- Shell ---------- */
+    .shell { display: grid; grid-template-columns: 238px 1fr; min-height: 100vh; }
+    .sidebar {
+      background: rgba(6,14,30,0.88);
+      border-right: 1px solid var(--border);
+      padding: 18px 12px;
+      display: flex;
+      flex-direction: column;
+      backdrop-filter: blur(14px);
+      position: sticky; top: 0; height: 100vh;
+    }
+    .sb-brand { display: flex; align-items: center; gap: 10px; padding: 4px 8px 18px; border-bottom: 1px solid var(--border); margin-bottom: 14px; }
+    .sb-brand strong { font-size: 1.08rem; letter-spacing: -0.01em; }
+    .sb-brand small { display: block; color: var(--muted); font-size: 0.68rem; letter-spacing: 0.06em; }
+    .nav-btn {
+      display: flex; align-items: center; gap: 10px; width: 100%;
+      text-align: left; background: transparent; color: var(--muted);
+      border: 1px solid transparent; padding: 10px 12px; border-radius: 10px;
+      font-size: 0.87rem; font-weight: 500; cursor: pointer; margin-bottom: 4px;
+      transition: all .15s ease;
+    }
+    .nav-btn svg { width: 17px; height: 17px; flex-shrink: 0; }
+    .nav-btn:hover { background: rgba(56,189,248,0.08); color: var(--text); }
+    .nav-btn.active { background: var(--grad-soft); color: #67e8f9; border-color: var(--border-strong); font-weight: 600; }
+    .sb-footer { margin-top: auto; padding-top: 14px; border-top: 1px solid var(--border); font-size: 0.78rem; color: var(--muted); }
+
+    .main-col { display: flex; flex-direction: column; min-width: 0; }
+    .topbar {
+      display: flex; justify-content: space-between; align-items: center; gap: 12px;
+      padding: 14px 26px; background: rgba(6,14,30,0.72); border-bottom: 1px solid var(--border);
+      position: sticky; top: 0; z-index: 15; backdrop-filter: blur(12px);
+    }
+    .topbar h1 { margin: 0; font-size: 1.15rem; font-weight: 700; letter-spacing: -0.01em; }
+    .topbar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    main { padding: 22px 26px 40px; max-width: 1420px; width: 100%; }
+
+    /* ---------- Cards, Controls, Badges ---------- */
+    .card {
+      background: var(--glass);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+      margin-bottom: 18px;
+      backdrop-filter: blur(12px);
+      box-shadow: 0 8px 28px rgba(0,0,0,0.28);
+    }
+    .card-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
+    .card h2 { margin: 0; font-size: 0.88rem; text-transform: uppercase; letter-spacing: 0.06em; color: #a5b9d9; font-weight: 700; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
+    .kpi {
+      background: rgba(3,8,20,0.62);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+    }
+    .kpi .label { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+    .kpi .val { font-size: 1.55rem; font-weight: 800; margin-top: 6px; letter-spacing: -0.02em; }
+    .kpi .sub { font-size: 0.74rem; color: var(--muted); margin-top: 3px; }
+    .svc-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(275px, 1fr)); gap: 14px; }
+    .svc-card {
+      background: rgba(3,8,20,0.68);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      cursor: pointer;
+      transition: border-color .15s ease, transform .15s ease;
+    }
+    .svc-card:hover { border-color: rgba(6,182,212,0.55); transform: translateY(-1px); }
+    .svc-card.selected { border-color: var(--teal); box-shadow: 0 0 0 1px rgba(20,184,166,0.35), 0 0 24px rgba(20,184,166,0.12); }
+    .svc-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 12px; }
+    .svc-name { font-weight: 700; font-size: 0.96rem; }
+    .svc-id { font-size: 0.74rem; color: var(--muted); }
+    .svc-metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; font-size: 0.74rem; color: var(--muted); }
+    .svc-metrics strong { display: block; color: var(--text); font-size: 0.92rem; margin-top: 2px; font-weight: 700; }
+
+    .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+    .chart-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 16px; }
+    .chart-box { background: rgba(3,8,20,0.65); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
+    .chart-title { display: flex; justify-content: space-between; align-items: center; font-size: 0.82rem; font-weight: 600; color: #dbeafe; margin-bottom: 8px; }
+    .chart-legend { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; font-size: 0.72rem; color: var(--muted); }
+    .leg-item { display: inline-flex; align-items: center; gap: 4px; }
+    .leg-swatch { width: 9px; height: 3px; border-radius: 2px; }
+
+    button {
+      background: var(--grad); color: #04121f; border: none;
+      padding: 7px 13px; border-radius: 8px; font-weight: 600;
+      cursor: pointer; font-size: 0.82rem;
+    }
+    button.secondary { background: rgba(15,32,62,0.85); color: var(--text); border: 1px solid var(--border); }
+    button.secondary.active { background: var(--grad-soft); color: #67e8f9; border-color: var(--border-strong); }
+    button.danger { background: rgba(239,68,68,0.18); color: #fecaca; border: 1px solid rgba(239,68,68,0.45); }
+    button.small { padding: 4px 9px; font-size: 0.75rem; }
+    input, select {
+      background: rgba(3,8,20,0.75); color: var(--text); border: 1px solid var(--border);
+      padding: 8px 10px; border-radius: 8px; font-size: 0.84rem;
+    }
+    .subtabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 14px; }
+
+    table { width: 100%; border-collapse: collapse; font-size: 0.83rem; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid rgba(56,189,248,0.1); vertical-align: top; }
+    th { color: var(--muted); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; font-weight: 600; }
+    .badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: 0.69rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em; white-space: nowrap; }
+    .b-ok { background: rgba(34,197,94,0.14); color: #4ade80; border: 1px solid rgba(34,197,94,0.35); }
+    .b-warn { background: rgba(245,158,11,0.14); color: #fbbf24; border: 1px solid rgba(245,158,11,0.35); }
+    .b-err { background: rgba(239,68,68,0.14); color: #f87171; border: 1px solid rgba(239,68,68,0.35); }
+    .b-muted { background: rgba(100,116,139,0.18); color: #cbd5e1; border: 1px solid rgba(100,116,139,0.35); }
+
+    /* ---------- Incident Expandable 7-Step Timeline ---------- */
+    .inc-item { background: rgba(3,8,20,0.62); border: 1px solid var(--border); border-radius: 12px; margin-bottom: 12px; overflow: hidden; }
+    .inc-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 13px 16px; cursor: pointer; flex-wrap: wrap; }
+    .inc-row:hover { background: rgba(56,189,248,0.05); }
+    .inc-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .inc-body { border-top: 1px solid var(--border); padding: 16px; background: rgba(7,18,38,0.55); }
+    .timeline { display: grid; gap: 10px; border-left: 2px solid rgba(6,182,212,0.35); margin-left: 8px; padding-left: 16px; }
+    .t-step { position: relative; background: rgba(3,8,20,0.7); border: 1px solid var(--border); border-radius: 10px; padding: 11px 14px; }
+    .t-step::before { content: ""; position: absolute; left: -23px; top: 14px; width: 10px; height: 10px; border-radius: 50%; background: var(--cyan); box-shadow: 0 0 8px var(--cyan); }
+    .t-step.s-ok::before { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+    .t-step.s-warn::before { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+    .t-step.s-err::before { background: var(--err); box-shadow: 0 0 8px var(--err); }
+    .t-step.s-muted::before { background: #64748b; box-shadow: none; }
+    .t-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 4px; font-weight: 700; font-size: 0.84rem; }
+    .t-detail { font-size: 0.8rem; color: #cbd5e1; white-space: pre-wrap; word-break: break-word; }
+
+    .empty { padding: 14px; color: var(--muted); background: rgba(3,8,20,0.55); border: 1px dashed var(--border); border-radius: 10px; font-size: 0.85rem; }
+    .error-banner { padding: 11px 14px; color: #fecaca; background: rgba(239,68,68,0.14); border: 1px solid rgba(239,68,68,0.5); border-radius: 10px; font-size: 0.85rem; margin-bottom: 14px; }
+    pre { white-space: pre-wrap; word-break: break-word; font-size: 0.78rem; background: rgba(3,8,20,0.8); border: 1px solid var(--border); padding: 12px; border-radius: 10px; max-height: 360px; overflow: auto; margin: 0; }
+    .kv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
+    .kv { background: rgba(3,8,20,0.6); border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px; font-size: 0.8rem; }
+    .kv small { display: block; color: var(--muted); font-size: 0.7rem; text-transform: uppercase; margin-bottom: 3px; }
+    .toggle-row { display: flex; justify-content: space-between; align-items: center; gap: 14px; padding: 12px 14px; background: rgba(3,8,20,0.62); border: 1px solid var(--border); border-radius: 10px; }
+
+    @media (max-width: 960px) {
+      .landing-wrap { grid-template-columns: 1fr; gap: 28px; padding: 28px 18px; }
+      .feat-grid { grid-template-columns: repeat(2, 1fr); }
+      .shell { grid-template-columns: 1fr; }
+      .sidebar { position: static; height: auto; border-right: none; border-bottom: 1px solid var(--border); }
+      .two-col { grid-template-columns: 1fr; }
+      .chart-grid { grid-template-columns: 1fr; }
+    }
   </style>
 </head>
 <body>
-  <header>
-    <div class="brand"><span class="dot"></span><h1>Self-Heal Control Plane</h1></div>
-    <div id="user-bar" class="hidden">
-      <span id="user-info" style="color:var(--muted);margin-right:12px;font-size:0.85rem;"></span>
-      <button class="secondary" onclick="refreshAll()">Refresh</button>
-      <button class="danger" onclick="logout()">Sign Out</button>
+  <!-- ================= PUBLIC LANDING & LOGIN ================= -->
+  <section id="landing-page" class="landing-wrap">
+    <div>
+      <div class="brand-hero">
+        <svg width="56" height="56" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <defs>
+            <linearGradient id="shGrad" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#0ea5e9"/><stop offset="55%" stop-color="#14b8a6"/><stop offset="100%" stop-color="#10b981"/>
+            </linearGradient>
+          </defs>
+          <path d="M32 4L54 12.5V30.5C54 44.6 44.6 54.4 32 60C19.4 54.4 10 44.6 10 30.5V12.5L32 4Z" fill="url(#shGrad)" fill-opacity="0.22" stroke="url(#shGrad)" stroke-width="3"/>
+          <path d="M16 33H24L28 22L34 42L39 29L42 33H48" stroke="#e0f2fe" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <div>
+          <div class="brand-title">Self-<span>Heal</span></div>
+          <div class="brand-tag">Detect · Diagnose · Recover · Verify</div>
+        </div>
+      </div>
+      <div class="accent-bar"></div>
+      <h1 class="hero-h1">Intelligent. Autonomous. <span>Resilient.</span></h1>
+      <p class="hero-desc">Self-Heal monitors your microservices in real time, diagnoses failures with ML and AI evidence, validates every action through deterministic safety policies, and verifies application-level recovery.</p>
+      <div class="feat-grid">
+        <div class="feat-item">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20V14M10 20V8M16 20V11M22 20V4"/></svg>
+          <div>Real-Time Monitoring</div>
+        </div>
+        <div class="feat-item">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M9 10a2 2 0 1 1 3 1.7V14M12 17h.01"/></svg>
+          <div>ML-Powered Insights</div>
+        </div>
+        <div class="feat-item">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+          <div>Autonomous Recovery</div>
+        </div>
+        <div class="feat-item">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+          <div>Verified Health</div>
+        </div>
+      </div>
     </div>
-  </header>
 
-  <section id="login-card" class="card" style="max-width:540px;margin:60px auto;">
-    <h2>Operator Sign In</h2>
-    <p style="color:var(--muted);font-size:0.88rem;">Sign in with a verified Self-Heal operator account (JWT with server-assigned tenant membership).</p>
-    <div style="display:grid;gap:10px;">
-      <input id="email" type="email" placeholder="Operator Email" />
-      <input id="password" type="password" placeholder="Password" />
-      <div><button onclick="login()">Sign In</button></div>
+    <div class="login-card">
+      <div style="text-align:center;">
+        <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#14b8a6" stroke-width="1.8"><circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 3.6-7 8-7s8 3 8 7"/></svg>
+      </div>
+      <h2>Welcome Back</h2>
+      <p class="login-sub">Sign in to access the Self-Heal control center</p>
+      <form id="login-form" onsubmit="event.preventDefault(); login();">
+        <div class="field"><input id="email" type="email" autocomplete="username" placeholder="Operator email address" required /></div>
+        <div class="field">
+          <input id="password" type="password" autocomplete="current-password" placeholder="Password" required />
+          <button type="button" class="pwd-toggle" onclick="togglePwd()" aria-label="Show password">Show</button>
+        </div>
+        <button type="submit" class="btn-primary">Sign In →</button>
+      </form>
+      <div id="login-error" class="error-banner hidden" style="margin-top:14px;margin-bottom:0;"></div>
+      <div class="status-pill">
+        <span id="public-status-dot" class="dot muted"></span>
+        <span id="public-status-text">Checking platform status...</span>
+      </div>
     </div>
-    <div id="login-error" class="error-banner hidden" style="margin-top:12px;"></div>
   </section>
 
-  <div id="app" class="layout hidden">
-    <aside id="nav">
-      <button class="nav-btn active" data-tab="overview" onclick="switchTab('overview')">Overview</button>
-      <button class="nav-btn" data-tab="services" onclick="switchTab('services')">Services</button>
-      <button class="nav-btn" data-tab="incidents" onclick="switchTab('incidents')">Incidents</button>
-      <button class="nav-btn" data-tab="intelligence" onclick="switchTab('intelligence')">Recovery Intelligence</button>
-      <button class="nav-btn" data-tab="history" onclick="switchTab('history')">Recovery History</button>
-      <button class="nav-btn" data-tab="escalations" onclick="switchTab('escalations')">Escalations</button>
-      <button class="nav-btn" data-tab="policies" onclick="switchTab('policies')">Autonomy Policies</button>
-      <button class="nav-btn" data-tab="lab" onclick="switchTab('lab')">Recovery Lab</button>
+  <!-- ================= AUTHENTICATED DASHBOARD ================= -->
+  <div id="app" class="shell hidden">
+    <aside class="sidebar">
+      <div class="sb-brand">
+        <svg width="30" height="30" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <path d="M32 4L54 12.5V30.5C54 44.6 44.6 54.4 32 60C19.4 54.4 10 44.6 10 30.5V12.5L32 4Z" fill="#14b8a6" fill-opacity="0.22" stroke="#14b8a6" stroke-width="3.5"/>
+          <path d="M16 33H24L28 22L34 42L39 29L42 33H48" stroke="#e0f2fe" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <div><strong>Self-Heal</strong><small>Control Center</small></div>
+      </div>
+      <nav id="nav">
+        <button class="nav-btn active" data-tab="overview" onclick="switchTab('overview')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+          Overview
+        </button>
+        <button class="nav-btn" data-tab="monitoring" onclick="switchTab('monitoring')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          Monitoring
+        </button>
+        <button class="nav-btn" data-tab="services" onclick="switchTab('services')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="6" rx="2"/><rect x="2" y="14" width="20" height="6" rx="2"/><path d="M6 7h.01M6 17h.01"/></svg>
+          Services
+        </button>
+        <button class="nav-btn" data-tab="incidents" onclick="switchTab('incidents')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+          Incidents &amp; Recovery
+        </button>
+        <button class="nav-btn" data-tab="lab" onclick="switchTab('lab')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 3h6M10 3v6l-5 9a2 2 0 0 0 1.7 3h10.6a2 2 0 0 0 1.7-3l-5-9V3"/></svg>
+          Recovery Lab
+        </button>
+        <button class="nav-btn" data-tab="policies" onclick="switchTab('policies')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          Policies &amp; Settings
+        </button>
+      </nav>
+      <div class="sb-footer">
+        <div id="user-info" style="margin-bottom:8px;word-break:break-word;"></div>
+        <button class="danger small" style="width:100%;" onclick="logout()">Sign Out</button>
+      </div>
     </aside>
 
-    <main>
-      <div id="global-error" class="error-banner hidden"></div>
-
-      <section id="tab-overview" class="tab-view">
-        <div class="card">
-          <h2>System Health &amp; KPIs</h2>
-          <div id="kpi-grid" class="grid"><div class="empty">Loading telemetry...</div></div>
+    <div class="main-col">
+      <header class="topbar">
+        <h1 id="page-title">Overview</h1>
+        <div class="topbar-actions">
+          <span id="last-updated" style="color:var(--muted);font-size:0.78rem;"></span>
+          <button class="secondary small" onclick="refreshAll()">↻ Refresh</button>
         </div>
-        <div class="card">
-          <h2>Microservices Matrix</h2>
-          <div id="overview-services" class="svc-grid"><div class="empty">Loading services...</div></div>
-        </div>
-      </section>
+      </header>
 
-      <section id="tab-services" class="tab-view hidden">
-        <div class="card">
-          <h2>All Six Business Services — Health &amp; Prometheus Metrics</h2>
-          <div id="services-container"><div class="empty">Loading service metrics...</div></div>
-        </div>
-      </section>
+      <main>
+        <div id="global-error" class="error-banner hidden"></div>
 
-      <section id="tab-incidents" class="tab-view hidden">
-        <div class="card">
-          <h2>Incidents &amp; ML Anomaly Findings</h2>
-          <div id="incidents-container"><div class="empty">Loading incidents...</div></div>
-        </div>
-      </section>
-
-      <section id="tab-intelligence" class="tab-view hidden">
-        <div class="card">
-          <h2>AI/ML Diagnoses, Safety Decisions &amp; Operator Approvals</h2>
-          <div id="decisions-container"><div class="empty">Loading recovery decisions...</div></div>
-        </div>
-      </section>
-
-      <section id="tab-history" class="tab-view hidden">
-        <div class="card">
-          <h2>Recovery Execution &amp; Application Verification History</h2>
-          <div id="history-container"><div class="empty">Loading recovery history...</div></div>
-        </div>
-      </section>
-
-      <section id="tab-escalations" class="tab-view hidden">
-        <div class="card">
-          <h2>Escalations &amp; Ownership</h2>
-          <div id="escalations-container"><div class="empty">Loading escalations...</div></div>
-        </div>
-      </section>
-
-      <section id="tab-policies" class="tab-view hidden">
-        <div class="card">
-          <h2>Autonomy Policy Controls (Server-Enforced Bounds)</h2>
-          <div style="display:grid;gap:12px;max-width:680px;">
-            <label><input id="pol-autonomy" type="checkbox" /> Enable Autonomy (constrained to server-approved pairs)</label>
-            <label><input id="pol-kill" type="checkbox" /> <strong>Emergency Kill Switch</strong> (halt all autonomous and manual recovery)</label>
-            <div style="display:flex;gap:12px;flex-wrap:wrap;">
-              <label>Cooldown (s): <input id="pol-cooldown" type="number" min="30" max="3600" value="60" style="width:95px" /></label>
-              <label>Max Retries: <input id="pol-retries" type="number" min="1" max="2" value="2" style="width:75px" /></label>
-              <label>Max Replicas: <input id="pol-replicas" type="number" min="1" max="5" value="5" style="width:75px" /></label>
+        <!-- 1. OVERVIEW -->
+        <section id="tab-overview" class="tab-view">
+          <div class="card">
+            <div class="card-head"><h2>Platform Summary</h2><span id="ov-health-badge"></span></div>
+            <div id="kpi-grid" class="kpi-grid"><div class="empty">Loading telemetry...</div></div>
+          </div>
+          <div class="two-col">
+            <div class="card">
+              <div class="card-head"><h2>Historical Error Rate (Prometheus · 1h)</h2></div>
+              <div id="ov-health-chart"><div class="empty">Loading chart...</div></div>
             </div>
-            <label>Enabled Pairs (comma-separated <code>fault:action:target</code>):<br />
-              <input id="pol-pairs" type="text" style="width:100%;margin-top:6px;" placeholder="worker_or_process_crash:restart_pod:background-job-worker" />
-            </label>
-            <div><button onclick="savePolicy()">Save Policy</button> <span id="pol-msg" style="color:var(--muted)"></span></div>
+            <div class="card">
+              <div class="card-head"><h2>Latest Recovery Activity</h2></div>
+              <div id="ov-recent-recovery"><div class="empty">Loading recovery activity...</div></div>
+            </div>
           </div>
-        </div>
-      </section>
+          <div class="card">
+            <div class="card-head"><h2>Microservices Health</h2></div>
+            <div id="overview-services" class="svc-grid"><div class="empty">Loading services...</div></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>Recent Incidents</h2></div>
+            <div id="ov-recent-incidents"><div class="empty">Loading incidents...</div></div>
+          </div>
+        </section>
 
-      <section id="tab-lab" class="tab-view hidden">
-        <div class="card">
-          <h2>Recovery Lab — Controlled Failure &amp; Recovery Showcase</h2>
-          <p style="color:var(--muted);font-size:0.86rem;">Triggers controlled failures in test/development environments only. Every action passes through real evidence collection, ML anomaly detection, AI/rule diagnosis, deterministic safety validation, and application verification.</p>
-          <div id="lab-status" style="margin-bottom:14px;"><div class="empty">Loading Recovery Lab status...</div></div>
-          <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px;">
-            <select id="lab-scenario">
-              <option value="worker_crash">Worker Crash (background-job-worker)</option>
-              <option value="api_gateway_http_500">API Gateway HTTP 500</option>
-              <option value="api_gateway_latency">API Gateway High Latency</option>
-              <option value="kafka_lag">Kafka Consumer Interruption / Lag</option>
-              <option value="postgres_failure">PostgreSQL Connection Failure (Always Escalates)</option>
-              <option value="integration_rate_limit">Integration Service 429 (Always Escalates)</option>
-            </select>
-            <input id="lab-duration" type="number" min="5" max="120" value="20" style="width:90px" title="Duration (seconds)" />
-            <label style="font-size:0.85rem;"><input id="lab-auto" type="checkbox" checked /> Run Autonomous/Triage Pipeline</label>
-            <button onclick="triggerLab()">Trigger Failure &amp; Observe</button>
-            <button class="secondary" onclick="restoreLab()">Restore Environment</button>
+        <!-- 2. MONITORING -->
+        <section id="tab-monitoring" class="tab-view hidden">
+          <div class="card">
+            <div class="card-head">
+              <h2>Prometheus Observability</h2>
+              <div id="range-buttons" style="display:flex;gap:6px;">
+                <button class="secondary small" data-range="15m" onclick="setMonRange('15m')">15m</button>
+                <button class="secondary small active" data-range="1h" onclick="setMonRange('1h')">1h</button>
+                <button class="secondary small" data-range="6h" onclick="setMonRange('6h')">6h</button>
+                <button class="secondary small" data-range="24h" onclick="setMonRange('24h')">24h</button>
+              </div>
+            </div>
+            <div id="mon-status" style="margin-bottom:12px;"></div>
+            <div id="mon-charts" class="chart-grid"><div class="empty">Loading Prometheus time-series...</div></div>
           </div>
-          <pre id="lab-output">Trigger a scenario to inspect the real detection, evidence, ML finding, safety decision, and recovery outcome.</pre>
-        </div>
-      </section>
-    </main>
+          <div class="card">
+            <div class="card-head"><h2>Prometheus Alerts</h2></div>
+            <div id="mon-alerts"><div class="empty">Loading alerts...</div></div>
+          </div>
+        </section>
+
+        <!-- 3. SERVICES -->
+        <section id="tab-services" class="tab-view hidden">
+          <div class="card">
+            <div class="card-head"><h2>Six Business Microservices</h2><span style="font-size:0.78rem;color:var(--muted);">Click a service to inspect details</span></div>
+            <div id="services-cards" class="svc-grid"><div class="empty">Loading services...</div></div>
+          </div>
+          <div id="service-detail" class="card hidden"></div>
+        </section>
+
+        <!-- 4. INCIDENTS & RECOVERY -->
+        <section id="tab-incidents" class="tab-view hidden">
+          <div class="card">
+            <div class="subtabs">
+              <button class="secondary small active" data-sub="all" onclick="switchIncSub('all')">All Incidents</button>
+              <button class="secondary small" data-sub="history" onclick="switchIncSub('history')">Recovery History</button>
+              <button class="secondary small" data-sub="escalations" onclick="switchIncSub('escalations')">Escalations</button>
+            </div>
+            <div id="inc-sub-all"><div class="empty">Loading incidents...</div></div>
+            <div id="inc-sub-history" class="hidden"><div class="empty">Loading recovery history...</div></div>
+            <div id="inc-sub-escalations" class="hidden"><div class="empty">Loading escalations...</div></div>
+          </div>
+        </section>
+
+        <!-- 5. RECOVERY LAB -->
+        <section id="tab-lab" class="tab-view hidden">
+          <div class="card">
+            <div class="card-head"><h2>Recovery Lab — Controlled Failure &amp; Verification</h2></div>
+            <p style="color:var(--muted);font-size:0.85rem;margin-top:0;">Executes controlled scenarios in development/testing environments only. Every action passes through real evidence collection, ML anomaly detection, AI/rule diagnosis, deterministic safety checks, and application-level verification.</p>
+            <div id="lab-status" class="kpi-grid" style="margin-bottom:14px;"><div class="empty">Loading status...</div></div>
+            <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px;">
+              <select id="lab-scenario">
+                <option value="worker_crash">Worker Crash (background-job-worker)</option>
+                <option value="api_gateway_http_500">API Gateway HTTP 500</option>
+                <option value="api_gateway_latency">API Gateway High Latency</option>
+                <option value="kafka_lag">Kafka Consumer Interruption / Lag</option>
+                <option value="postgres_failure">PostgreSQL Connection Failure (Always Escalates)</option>
+                <option value="integration_rate_limit">Integration Service 429 (Always Escalates)</option>
+              </select>
+              <label style="font-size:0.82rem;color:var(--muted);">Duration (s): <input id="lab-duration" type="number" min="5" max="120" value="20" style="width:76px" /></label>
+              <label style="font-size:0.84rem;"><input id="lab-auto" type="checkbox" checked /> Run recovery pipeline</label>
+              <button onclick="triggerLab()">Trigger Scenario</button>
+              <button class="secondary" onclick="restoreLab()">Restore Environment</button>
+            </div>
+            <div id="lab-summary" style="margin-bottom:12px;"></div>
+            <pre id="lab-output">Trigger a scenario to inspect real detection, evidence, ML findings, safety decisions, and verification outcomes.</pre>
+          </div>
+        </section>
+
+        <!-- 6. POLICIES & SETTINGS -->
+        <section id="tab-policies" class="tab-view hidden">
+          <div class="two-col">
+            <div class="card">
+              <div class="card-head"><h2>Autonomy &amp; Safety Controls</h2></div>
+              <div style="display:grid;gap:12px;">
+                <div class="toggle-row">
+                  <div><strong>Autonomous Recovery</strong><div style="font-size:0.78rem;color:var(--muted);">Constrained to server-approved low-risk pairs only.</div></div>
+                  <input id="pol-autonomy" type="checkbox" />
+                </div>
+                <div class="toggle-row" style="border-color:rgba(239,68,68,0.38);">
+                  <div><strong style="color:#fca5a5;">Emergency Kill Switch</strong><div style="font-size:0.78rem;color:var(--muted);">Immediately halts all autonomous and manual executions.</div></div>
+                  <input id="pol-kill" type="checkbox" />
+                </div>
+                <div class="kv-grid">
+                  <label class="kv"><small>Cooldown (30–3600s)</small><input id="pol-cooldown" type="number" min="30" max="3600" style="width:100%;" /></label>
+                  <label class="kv"><small>Max Retries (1–2)</small><input id="pol-retries" type="number" min="1" max="2" style="width:100%;" /></label>
+                  <label class="kv"><small>Max Replicas (1–5)</small><input id="pol-replicas" type="number" min="1" max="5" style="width:100%;" /></label>
+                </div>
+                <label class="kv"><small>Allowed Autonomous Actions (comma-separated fault:action:target)</small>
+                  <input id="pol-pairs" type="text" style="width:100%;margin-top:4px;" placeholder="worker_or_process_crash:restart_pod:background-job-worker" />
+                </label>
+                <div><button onclick="savePolicy()">Save Policy</button> <span id="pol-msg" style="font-size:0.82rem;color:var(--muted);margin-left:8px;"></span></div>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-head"><h2>Server-Enforced Policy Reference</h2></div>
+              <div id="pol-ref" class="kv-grid"><div class="empty">Loading server rules...</div></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
   </div>
 
   <script>
+    const SERVICE_LABELS = {
+      "api-gateway": "API Gateway",
+      "auth-service": "Authentication Service",
+      "project-task-service": "Project & Task Service",
+      "background-job-service": "Background Job Service",
+      "notification-service": "Notification Service",
+      "integration-service": "Integration Service",
+    };
+    const CHART_COLORS = ["#06b6d4", "#10b981", "#38bdf8", "#f59e0b", "#a78bfa", "#fb7185"];
+    const TAB_TITLES = {
+      overview: "Overview",
+      monitoring: "Monitoring",
+      services: "Services",
+      incidents: "Incidents & Recovery",
+      lab: "Recovery Lab",
+      policies: "Policies & Settings",
+    };
+
     let TOKEN = sessionStorage.getItem("sh_token") || "";
     let AUTH_TOKENS = {};
     let ACTIVE_TAB = "overview";
+    let MON_RANGE = "1h";
+    let SELECTED_SERVICE = null;
+    let EXPANDED_INCIDENT = null;
+    let SELECTED_ESCALATION = null;
+    let ESCALATION_DETAIL = null;
+    let STATE = { overview: null, incidents: [], decisions: [], history: [], escalations: [], policies: null, monitoring: null, lab: null };
 
     function el(tag, attrs = {}, children = []) {
       const node = document.createElement(tag);
-      for (const [k, v] of Object.entries(attrs)) {
+      for (const [k, v] of Object.entries(attrs || {})) {
         if (k === "className") node.className = v;
         else if (k === "style") node.setAttribute("style", v);
         else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2).toLowerCase(), v);
-        else node.setAttribute(k, v);
+        else if (v != null && v !== false) node.setAttribute(k, v === true ? "" : String(v));
       }
       for (const c of (Array.isArray(children) ? children : [children])) {
-        if (c == null) continue;
+        if (c == null || c === false) continue;
         node.appendChild(typeof c === "string" || typeof c === "number" ? document.createTextNode(String(c)) : c);
       }
       return node;
     }
 
-    function badge(val) {
-      const v = String(val || "unknown").toLowerCase();
-      const cls = ["ready", "healthy", "resolved", "passed", "success", "approved", "autonomous_executed"].includes(v)
-        ? "badge ok"
-        : (["open", "recovering", "acknowledged", "pending", "inconclusive", "degraded", "starting"].includes(v) ? "badge warn" : "badge err");
-      return el("span", { className: cls }, v);
+    function mount(id, node) {
+      const target = document.getElementById(id);
+      if (target) target.replaceChildren(...(Array.isArray(node) ? node : [node]));
     }
+
+    function badge(text) {
+      const t = String(text || "unknown").toLowerCase();
+      let cls = "b-muted";
+      if (["ready","healthy","online","passed","success","resolved","approved","completed","true"].includes(t)) cls = "b-ok";
+      else if (["degraded","pending","open","recovering","inconclusive","warning","acknowledged","not_executed"].includes(t)) cls = "b-warn";
+      else if (["failed","unhealthy","unreachable","offline","rejected","denied","error","high","critical","firing","blocked","false"].includes(t)) cls = "b-err";
+      return el("span", { className: `badge ${cls}` }, text || "unknown");
+    }
+
+    function fmtNum(v, digits = 1, suffix = "") {
+      return (v != null && Number.isFinite(Number(v))) ? Number(v).toFixed(digits) + suffix : "—";
+    }
+    function fmtTime(v) { return v ? new Date(v).toLocaleString() : "—"; }
 
     function mkTable(headers, rows) {
       return el("table", {}, [
@@ -212,226 +559,601 @@
       ]);
     }
 
-    function mount(id, node) {
-      document.getElementById(id).replaceChildren(node);
-    }
+    function renderLineChart(seriesList, unit = "", height = 140) {
+      const nonEmpty = (seriesList || []).filter(s => Array.isArray(s.points) && s.points.length > 0);
+      if (!nonEmpty.length) return el("div", { className: "empty" }, "No data reported by Prometheus for this range.");
+      const W = 520, H = height, pad = 28;
+      let minT = Infinity, maxT = -Infinity, minV = Infinity, maxV = -Infinity;
+      for (const s of nonEmpty) {
+        for (const [t, v] of s.points) {
+          if (t < minT) minT = t;
+          if (t > maxT) maxT = t;
+          if (v < minV) minV = v;
+          if (v > maxV) maxV = v;
+        }
+      }
+      if (minV === maxV) { minV = Math.max(0, minV - 1); maxV = maxV + 1; }
+      if (minT === maxT) { maxT = minT + 1; }
+      const x = t => pad + ((t - minT) / (maxT - minT)) * (W - pad * 1.4);
+      const y = v => (H - 18) - ((v - minV) / (maxV - minV)) * (H - 30);
 
-    function switchTab(tab) {
-      ACTIVE_TAB = tab;
-      document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
-      document.querySelectorAll(".tab-view").forEach(s => s.classList.toggle("hidden", s.id !== "tab-" + tab));
+      const svgNS = "http://www.w3.org/2000/svg";
+      const svg = document.createElementNS(svgNS, "svg");
+      svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+      svg.setAttribute("style", "width:100%;height:auto;display:block;");
+
+      for (let i = 0; i <= 2; i++) {
+        const val = minV + ((maxV - minV) * i) / 2;
+        const yy = y(val);
+        const line = document.createElementNS(svgNS, "line");
+        line.setAttribute("x1", pad); line.setAttribute("x2", W - 8);
+        line.setAttribute("y1", yy); line.setAttribute("y2", yy);
+        line.setAttribute("stroke", "rgba(148,163,184,0.16)");
+        line.setAttribute("stroke-dasharray", "3 3");
+        svg.appendChild(line);
+        const lbl = document.createElementNS(svgNS, "text");
+        lbl.setAttribute("x", 2); lbl.setAttribute("y", yy + 3);
+        lbl.setAttribute("fill", "#8ea4c8"); lbl.setAttribute("font-size", "9");
+        lbl.textContent = val.toFixed(val >= 10 ? 0 : 2);
+        svg.appendChild(lbl);
+      }
+
+      const legend = [];
+      nonEmpty.forEach((s, idx) => {
+        const color = CHART_COLORS[idx % CHART_COLORS.length];
+        const pts = s.points.map(([t, v]) => `${x(t).toFixed(1)},${y(v).toFixed(1)}`).join(" ");
+        const pl = document.createElementNS(svgNS, "polyline");
+        pl.setAttribute("fill", "none"); pl.setAttribute("stroke", color);
+        pl.setAttribute("stroke-width", "2"); pl.setAttribute("points", pts);
+        svg.appendChild(pl);
+        const last = s.points[s.points.length - 1][1];
+        legend.push(el("span", { className: "leg-item" }, [
+          el("span", { className: "leg-swatch", style: `background:${color}` }),
+          `${s.label}: ${Number(last).toFixed(last >= 10 ? 1 : 2)}${unit}`,
+        ]));
+      });
+
+      return el("div", {}, [svg, el("div", { className: "chart-legend" }, legend)]);
     }
 
     async function api(path, opts = {}) {
-      const res = await fetch(path, {
-        ...opts,
-        headers: { "Authorization": "Bearer " + TOKEN, "Content-Type": "application/json", ...(opts.headers || {}) },
-      });
-      if (res.status === 401) { logout(); throw new Error("Session expired"); }
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.detail || "Request failed (" + res.status + ")");
-      return data;
+      const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
+      if (TOKEN) headers["Authorization"] = `Bearer ${TOKEN}`;
+      const res = await fetch(path, { ...opts, headers });
+      if (res.status === 401 && path !== "/auth/login") { logout(); throw new Error("Session expired. Please sign in again."); }
+      const ct = res.headers.get("content-type") || "";
+      const body = ct.includes("application/json") ? await res.json() : await res.text();
+      if (!res.ok) throw new Error((body && body.detail) ? body.detail : `HTTP ${res.status}`);
+      return body;
+    }
+
+    async function loadPublicHealth() {
+      const dot = document.getElementById("public-status-dot");
+      const txt = document.getElementById("public-status-text");
+      try {
+        const r = await fetch("/dashboard/api/public-health");
+        if (!r.ok) throw new Error();
+        const d = await r.json();
+        if (d.status === "online") { dot.className = "dot ok"; txt.textContent = `Platform Online (${d.ready_count}/${d.total_count} services ready)`; }
+        else if (d.status === "degraded") { dot.className = "dot warn"; txt.textContent = `Platform Degraded (${d.ready_count}/${d.total_count} services ready)`; }
+        else { dot.className = "dot err"; txt.textContent = `Platform Offline (${d.ready_count}/${d.total_count} services ready)`; }
+      } catch {
+        dot.className = "dot muted"; txt.textContent = "Platform status unavailable";
+      }
+    }
+
+    function togglePwd() {
+      const inp = document.getElementById("password");
+      inp.type = inp.type === "password" ? "text" : "password";
     }
 
     async function login() {
       const err = document.getElementById("login-error");
       err.classList.add("hidden");
       try {
-        const email = document.getElementById("email").value;
-        const password = document.getElementById("password").value;
-        const res = await fetch("/auth/login", {
+        const data = await fetch("/auth/login", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ email, password }),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || "Login failed");
+          body: JSON.stringify({ email: document.getElementById("email").value.trim(), password: document.getElementById("password").value }),
+        }).then(async r => { const b = await r.json(); if (!r.ok) throw new Error(b.detail || "Login failed"); return b; });
         TOKEN = data.access_token;
         sessionStorage.setItem("sh_token", TOKEN);
         initApp();
-      } catch (e) {
-        err.textContent = e.message;
-        err.classList.remove("hidden");
-      }
+      } catch (e) { err.textContent = e.message; err.classList.remove("hidden"); }
     }
 
     function logout() {
-      TOKEN = "";
-      sessionStorage.removeItem("sh_token");
+      TOKEN = ""; sessionStorage.removeItem("sh_token"); AUTH_TOKENS = {};
       document.getElementById("app").classList.add("hidden");
-      document.getElementById("user-bar").classList.add("hidden");
-      document.getElementById("login-card").classList.remove("hidden");
+      document.getElementById("landing-page").classList.remove("hidden");
+      loadPublicHealth();
+    }
+
+    function switchTab(tab) {
+      ACTIVE_TAB = tab;
+      document.getElementById("page-title").textContent = TAB_TITLES[tab] || tab;
+      document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
+      document.querySelectorAll(".tab-view").forEach(s => s.classList.toggle("hidden", s.id !== `tab-${tab}`));
+    }
+
+    function switchIncSub(sub) {
+      document.querySelectorAll("[data-sub]").forEach(b => b.classList.toggle("active", b.dataset.sub === sub));
+      ["all", "history", "escalations"].forEach(k => document.getElementById(`inc-sub-${k}`).classList.toggle("hidden", k !== sub));
+    }
+
+    function openIncidentJourney(incidentId) {
+      EXPANDED_INCIDENT = Number(incidentId);
+      switchTab("incidents");
+      switchIncSub("all");
+      renderIncidents();
+    }
+
+    async function setMonRange(r) {
+      MON_RANGE = r;
+      document.querySelectorAll("#range-buttons button").forEach(b => b.classList.toggle("active", b.dataset.range === r));
+      try {
+        STATE.monitoring = await api(`/dashboard/api/monitoring?range=${encodeURIComponent(MON_RANGE)}`);
+        renderMonitoring();
+        renderOverview();
+      } catch (e) {
+        const gErr = document.getElementById("global-error");
+        gErr.textContent = e.message; gErr.classList.remove("hidden");
+      }
     }
 
     async function refreshAll() {
       const gErr = document.getElementById("global-error");
       gErr.classList.add("hidden");
       try {
-        const [ov, inc, dec, hist, esc, pol, lab] = await Promise.all([
+        const [ov, inc, dec, hist, esc, pol, mon, lab] = await Promise.all([
           api("/dashboard/api/overview"),
           api("/dashboard/api/incidents"),
           api("/dashboard/api/decisions"),
           api("/dashboard/api/history"),
           api("/dashboard/api/escalations"),
           api("/dashboard/api/policies"),
+          api(`/dashboard/api/monitoring?range=${encodeURIComponent(MON_RANGE)}`),
           api("/dashboard/api/lab/status"),
         ]);
-        document.getElementById("user-info").textContent = "Tenant: " + ov.tenant_id;
-        renderOverview(ov);
-        renderIncidents(inc.incidents || []);
-        renderDecisions(dec.decisions || []);
-        renderHistory(hist.history || []);
-        renderEscalations(esc.escalations || []);
-        renderPolicy(pol);
-        renderLabStatus(lab);
+        STATE = { overview: ov, incidents: inc.incidents || [], decisions: dec.decisions || [], history: hist.history || [], escalations: esc.escalations || [], policies: pol, monitoring: mon, lab };
+        document.getElementById("user-info").textContent = `Tenant: ${ov.tenant_id}`;
+        document.getElementById("last-updated").textContent = `Updated ${new Date().toLocaleTimeString()}`;
+        renderOverview();
+        renderMonitoring();
+        renderServices();
+        renderIncidents();
+        renderHistory();
+        renderEscalations();
+        renderPolicy();
+        renderLabStatus();
       } catch (e) {
-        gErr.textContent = e.message;
-        gErr.classList.remove("hidden");
+        gErr.textContent = e.message; gErr.classList.remove("hidden");
       }
     }
 
-    function renderOverview(ov) {
+    function renderOverview() {
+      const ov = STATE.overview; if (!ov) return;
+      const svcs = ov.services || [];
+      const readyCount = svcs.filter(s => s.status === "ready" || s.status === "healthy").length;
+      const ovStatus = readyCount === svcs.length && svcs.length > 0 ? "healthy" : (readyCount > 0 ? "degraded" : "offline");
+      mount("ov-health-badge", badge(`${ovStatus} (${readyCount}/${svcs.length})`));
+
       const s = ov.stats || {};
       const kpis = [
-        ["Active Incidents", s.active_incidents ?? 0],
-        ["Resolved Incidents", s.resolved_incidents ?? 0],
-        ["Failed Incidents", s.failed_incidents ?? 0],
-        ["Open Escalations", s.open_escalations ?? 0],
-        ["Success Rate", s.recovery_success_rate != null ? (s.recovery_success_rate * 100).toFixed(1) + "%" : "N/A"],
-        ["Median Detect (ms)", s.median_detection_ms != null ? s.median_detection_ms : "N/A"],
-        ["Avg Recovery (s)", s.avg_recovery_seconds != null ? s.avg_recovery_seconds : "N/A"],
+        ["Platform Health", svcs.length ? `${Math.round((readyCount / svcs.length) * 100)}%` : "—", `${readyCount}/${svcs.length} ready`],
+        ["Active Incidents", s.active_incidents ?? 0, "open or recovering"],
+        ["Resolved Incidents", s.resolved_incidents ?? 0, "verified outcomes"],
+        ["Failed Incidents", s.failed_incidents ?? 0, "requires attention"],
+        ["Recovery Success", s.recovery_success_rate != null ? `${(s.recovery_success_rate * 100).toFixed(1)}%` : "—", `${s.total_recovery_attempts ?? 0} attempts`],
+        ["Avg Recovery Time", s.avg_recovery_seconds != null ? `${s.avg_recovery_seconds}s` : "—", "measured duration"],
       ];
-      document.getElementById("kpi-grid").replaceChildren(
-        ...kpis.map(([l, v]) => el("div", { className: "stat" }, [el("div", { className: "label" }, l), el("div", { className: "val" }, String(v))]))
-      );
+      mount("kpi-grid", kpis.map(([l, v, sub]) => el("div", { className: "kpi" }, [
+        el("div", { className: "label" }, l),
+        el("div", { className: "val" }, String(v)),
+        el("div", { className: "sub" }, sub),
+      ])));
 
-      const cards = (ov.services || []).map(svc => {
+      const mon = STATE.monitoring;
+      if (mon && mon.prometheus_available) {
+        mount("ov-health-chart", renderLineChart((mon.series || {}).error_rate_pct || [], "%", 130));
+      } else {
+        mount("ov-health-chart", el("div", { className: "empty" }, "Prometheus metrics unavailable."));
+      }
+
+      const recentHist = STATE.history.slice(0, 5);
+      mount("ov-recent-recovery", recentHist.length
+        ? mkTable(["Incident", "Action", "Outcome", "Verify"], recentHist.map(h => el("tr", { style: "cursor:pointer", onClick: () => openIncidentJourney(h.incident_id) }, [
+            el("td", {}, `#${Number(h.incident_id)} (${h.affected_service})`),
+            el("td", {}, el("code", {}, h.action)),
+            el("td", {}, badge(h.outcome)),
+            el("td", {}, badge(h.verification_status || "n/a")),
+          ])))
+        : el("div", { className: "empty" }, "No recovery executions recorded yet."));
+
+      mount("overview-services", svcs.map(svc => {
         const m = svc.metrics || {};
-        return el("div", { className: "svc-card" }, [
-          el("div", { className: "svc-head" }, [el("strong", {}, svc.service), badge(svc.status)]),
+        return el("div", { className: "svc-card", onClick: () => { SELECTED_SERVICE = svc.service; switchTab("services"); renderServices(); } }, [
+          el("div", { className: "svc-head" }, [
+            el("div", {}, [el("div", { className: "svc-name" }, SERVICE_LABELS[svc.service] || svc.service), el("div", { className: "svc-id" }, svc.service)]),
+            badge(svc.status),
+          ]),
           el("div", { className: "svc-metrics" }, [
-            el("div", {}, ["CPU", el("strong", {}, m.cpu_percent != null ? Number(m.cpu_percent).toFixed(1) + "%" : "-")]),
-            el("div", {}, ["P95", el("strong", {}, m.p95_latency_seconds != null ? (Number(m.p95_latency_seconds) * 1000).toFixed(0) + "ms" : "-")]),
-            el("div", {}, ["Errors", el("strong", {}, m.http_error_rate != null ? (Number(m.http_error_rate) * 100).toFixed(2) + "%" : "-")]),
+            el("div", {}, ["CPU", el("strong", {}, fmtNum(m.cpu_percent, 1, "%"))]),
+            el("div", {}, ["p95 Latency", el("strong", {}, m.p95_latency_seconds != null ? `${(Number(m.p95_latency_seconds) * 1000).toFixed(0)}ms` : "—")]),
+            el("div", {}, ["Errors", el("strong", {}, m.http_error_rate != null ? `${(Number(m.http_error_rate) * 100).toFixed(2)}%` : "—")]),
           ]),
         ]);
-      });
-      document.getElementById("overview-services").replaceChildren(...cards);
+      }));
 
-      const rows = (ov.services || []).map(svc => {
+      const recentInc = STATE.incidents.slice(0, 6);
+      mount("ov-recent-incidents", recentInc.length
+        ? mkTable(["ID", "Service", "Signal", "Severity", "Status", "Detected"], recentInc.map(i => el("tr", { style: "cursor:pointer", onClick: () => openIncidentJourney(i.id) }, [
+            el("td", {}, `#${Number(i.id)}`),
+            el("td", {}, i.affected_service),
+            el("td", {}, i.failure_type),
+            el("td", {}, badge(i.severity)),
+            el("td", {}, badge(i.status)),
+            el("td", {}, fmtTime(i.detected_at)),
+          ])))
+        : el("div", { className: "empty" }, "No incidents recorded for this tenant."));
+    }
+
+    function renderMonitoring() {
+      const mon = STATE.monitoring;
+      if (!mon) return;
+      mount("mon-status", mon.prometheus_available
+        ? el("span", { style: "font-size:0.8rem;color:#4ade80;" }, `● Live Prometheus data (${mon.range}, step ${mon.step})`)
+        : el("span", { style: "font-size:0.8rem;color:#f87171;" }, "● Prometheus unavailable — historical metrics cannot be displayed (never fabricated)."));
+
+      const s = mon.series || {};
+      const defs = [
+        ["CPU Usage", s.cpu_percent, "%"],
+        ["Memory RSS", s.memory_rss_mb, " MiB"],
+        ["Request Latency (p50)", s.p50_latency_ms, " ms"],
+        ["Request Latency (p95)", s.p95_latency_ms, " ms"],
+        ["HTTP Error Rate", s.error_rate_pct, "%"],
+        ["Kafka Consumer Lag", s.kafka_lag, ""],
+        ["Job Failures / s", s.job_failures_rate, "/s"],
+        ["Job Throughput / s", s.job_throughput_rate, "/s"],
+      ];
+      mount("mon-charts", defs.map(([title, list, unit]) => el("div", { className: "chart-box" }, [
+        el("div", { className: "chart-title" }, [title, el("span", { style: "color:var(--muted);font-weight:400;" }, mon.range)]),
+        renderLineChart(list || [], unit, 145),
+      ])));
+
+      const alerts = mon.alerts || [];
+      mount("mon-alerts", alerts.length
+        ? mkTable(["Alert", "Severity", "State", "Service", "Summary"], alerts.map(a => el("tr", {}, [
+            el("td", {}, el("strong", {}, a.name)),
+            el("td", {}, badge(a.severity)),
+            el("td", {}, badge(a.state)),
+            el("td", {}, a.service || "—"),
+            el("td", {}, a.summary || "—"),
+          ])))
+        : el("div", { className: "empty" }, mon.prometheus_available ? "No active Prometheus alerts." : "Alert data unavailable because Prometheus is unreachable."));
+    }
+
+    function renderServices() {
+      const ov = STATE.overview; if (!ov) return;
+      const svcs = ov.services || [];
+      mount("services-cards", svcs.map(svc => {
         const m = svc.metrics || {};
-        return el("tr", {}, [
-          el("td", {}, el("strong", {}, svc.service)),
-          el("td", {}, badge(svc.status)),
-          el("td", {}, m.cpu_percent != null ? Number(m.cpu_percent).toFixed(1) + "%" : "-"),
-          el("td", {}, m.memory_rss_mb != null ? Number(m.memory_rss_mb).toFixed(1) + " MiB" : "-"),
-          el("td", {}, m.p95_latency_seconds != null ? (Number(m.p95_latency_seconds) * 1000).toFixed(1) + " ms" : "-"),
-          el("td", {}, m.http_error_rate != null ? (Number(m.http_error_rate) * 100).toFixed(2) + "%" : "-"),
-          el("td", {}, m.kafka_consumer_lag != null ? String(m.kafka_consumer_lag) : "-"),
-          el("td", {}, m.job_failure_rate != null ? Number(m.job_failure_rate).toFixed(4) : "-"),
-          el("td", {}, m.external_api_failure_rate != null ? Number(m.external_api_failure_rate).toFixed(4) : "-"),
+        const deps = Object.entries(svc.dependencies || {}).map(([k, v]) => `${k}: ${typeof v === "object" ? (v.status || JSON.stringify(v)) : v}`).join(", ");
+        return el("div", {
+          className: `svc-card ${SELECTED_SERVICE === svc.service ? "selected" : ""}`,
+          onClick: () => { SELECTED_SERVICE = svc.service; renderServices(); },
+        }, [
+          el("div", { className: "svc-head" }, [
+            el("div", {}, [el("div", { className: "svc-name" }, SERVICE_LABELS[svc.service] || svc.service), el("div", { className: "svc-id" }, svc.service)]),
+            badge(svc.status),
+          ]),
+          el("div", { className: "svc-metrics" }, [
+            el("div", {}, ["CPU", el("strong", {}, fmtNum(m.cpu_percent, 1, "%"))]),
+            el("div", {}, ["p95 Latency", el("strong", {}, m.p95_latency_seconds != null ? `${(Number(m.p95_latency_seconds) * 1000).toFixed(0)}ms` : "—")]),
+            el("div", {}, ["Errors", el("strong", {}, m.http_error_rate != null ? `${(Number(m.http_error_rate) * 100).toFixed(2)}%` : "—")]),
+          ]),
+          el("div", { style: "margin-top:10px;font-size:0.75rem;color:var(--muted);" }, deps ? `Dependencies: ${deps}` : "Dependencies: none reported"),
         ]);
-      });
-      mount("services-container", mkTable(["Service", "Status", "CPU", "Memory", "p95 Latency", "Error Rate", "Kafka Lag", "Job Fail/s", "Ext API Fail/s"], rows));
+      }));
+
+      const panel = document.getElementById("service-detail");
+      if (!SELECTED_SERVICE) { panel.classList.add("hidden"); return; }
+      const svc = svcs.find(s => s.service === SELECTED_SERVICE);
+      if (!svc) { panel.classList.add("hidden"); return; }
+      panel.classList.remove("hidden");
+      const m = svc.metrics || {};
+      const matchInc = STATE.incidents.filter(i => i.affected_service === svc.service || (svc.service === "background-job-service" && i.affected_service === "background-job-worker"));
+      const matchHist = STATE.history.filter(h => h.affected_service === svc.service || (svc.service === "background-job-service" && h.affected_service === "background-job-worker"));
+      const depEntries = Object.entries(svc.dependencies || {});
+
+      panel.replaceChildren(
+        el("div", { className: "card-head" }, [
+          el("h2", {}, `${SERVICE_LABELS[svc.service] || svc.service} — Detail`),
+          el("button", { className: "secondary small", onClick: () => { SELECTED_SERVICE = null; renderServices(); } }, "Close"),
+        ]),
+        el("div", { className: "kv-grid", style: "margin-bottom:14px;" }, [
+          el("div", { className: "kv" }, [el("small", {}, "Status"), badge(svc.status)]),
+          el("div", { className: "kv" }, [el("small", {}, "CPU"), fmtNum(m.cpu_percent, 1, "%")]),
+          el("div", { className: "kv" }, [el("small", {}, "Memory RSS"), fmtNum(m.memory_rss_mb, 1, " MiB")]),
+          el("div", { className: "kv" }, [el("small", {}, "p95 Latency"), m.p95_latency_seconds != null ? `${(Number(m.p95_latency_seconds) * 1000).toFixed(1)} ms` : "—"]),
+          el("div", { className: "kv" }, [el("small", {}, "Error Rate"), m.http_error_rate != null ? `${(Number(m.http_error_rate) * 100).toFixed(2)}%` : "—"]),
+          el("div", { className: "kv" }, [el("small", {}, "Kafka Lag"), m.kafka_consumer_lag != null ? String(m.kafka_consumer_lag) : "—"]),
+          el("div", { className: "kv" }, [el("small", {}, "Job Fail/s"), fmtNum(m.job_failure_rate, 4, "/s")]),
+          el("div", { className: "kv" }, [el("small", {}, "Ext API Fail/s"), fmtNum(m.external_api_failure_rate, 4, "/s")]),
+        ]),
+        el("div", { className: "two-col" }, [
+          el("div", {}, [
+            el("h2", { style: "margin-bottom:8px;" }, "Dependency Health"),
+            depEntries.length
+              ? mkTable(["Dependency", "State"], depEntries.map(([k, v]) => el("tr", {}, [el("td", {}, k), el("td", {}, badge(typeof v === "object" ? (v.status || "unknown") : String(v)))])))
+              : el("div", { className: "empty" }, "No dependency health data reported."),
+          ]),
+          el("div", {}, [
+            el("h2", { style: "margin-bottom:8px;" }, `Incidents (${matchInc.length}) & Recoveries (${matchHist.length})`),
+            matchInc.length
+              ? mkTable(["Incident", "Signal", "Status"], matchInc.slice(0, 6).map(i => el("tr", { style: "cursor:pointer", onClick: () => openIncidentJourney(i.id) }, [el("td", {}, `#${Number(i.id)}`), el("td", {}, i.failure_type), el("td", {}, badge(i.status))])))
+              : el("div", { className: "empty" }, "No incidents for this service."),
+          ]),
+        ]),
+      );
     }
 
-    function renderIncidents(list) {
-      if (!list.length) { mount("incidents-container", el("div", { className: "empty" }, "No incidents recorded for this tenant.")); return; }
-      const rows = list.map(i => el("tr", {}, [
-        el("td", {}, "#" + Number(i.id)),
-        el("td", {}, i.affected_service),
-        el("td", {}, i.failure_type),
-        el("td", {}, badge(i.severity)),
-        el("td", {}, badge(i.status)),
-        el("td", {}, (i.anomalies || []).map(a => `${a.detector}:${a.type} (${a.score})`).join(" | ") || "-"),
-        el("td", {}, i.detected_at ? new Date(i.detected_at).toLocaleString() : "-"),
-      ]));
-      mount("incidents-container", mkTable(["ID", "Service", "Type", "Severity", "Status", "ML Findings", "Detected At"], rows));
-    }
+    function buildTimeline(inc) {
+      const incDecisions = STATE.decisions.filter(d => d.incident_id === inc.id);
+      const hist = (inc.recovery_history || [])[0] || STATE.history.find(h => h.incident_id === inc.id);
+      const dec =
+        (hist && incDecisions.find(d => d.recovery_history_id === hist.id)) ||
+        incDecisions.find(d => d.execution_status && d.execution_status !== "not_executed") ||
+        incDecisions[0];
+      const otherDecs = dec ? incDecisions.filter(d => d.id !== dec.id) : [];
+      const anoms = inc.anomalies || [];
+      const ev = (dec && dec.evidence) || {};
+      const av = (dec && dec.app_verification) || null;
+      const checks = (av && av.checks) || {};
 
-    function renderDecisions(list) {
-      if (!list.length) { mount("decisions-container", el("div", { className: "empty" }, "No recovery decisions yet.")); return; }
-      const rows = list.map(d => {
-        const ctrls = [];
-        if (d.execution_status === "not_executed" && d.safety_approved && d.approval_status === "pending") {
-          ctrls.push(el("button", { onClick: () => approveDec(d.id, d.recommendation_fingerprint) }, "Approve"));
-          ctrls.push(el("button", { className: "danger", onClick: () => rejectDec(d.id) }, "Reject"));
-        } else if (d.execution_status === "not_executed" && d.approval_status === "approved" && AUTH_TOKENS[d.id]) {
-          ctrls.push(el("button", { onClick: () => execDec(d.id, d.recommendation_fingerprint) }, "Execute"));
-        } else {
-          ctrls.push("-");
+      const step = (cls, title, badgeEl, detailNode) => el("div", { className: `t-step ${cls}` }, [
+        el("div", { className: "t-head" }, [title, badgeEl]),
+        el("div", { className: "t-detail" }, detailNode),
+      ]);
+
+      // 1. Detection
+      const s1 = step("s-warn", "1. Detection", badge(inc.severity),
+        `Service: ${inc.affected_service} · Failure signal: ${inc.failure_type}\nDetected at: ${fmtTime(inc.detected_at)}`);
+
+      // 2. ML Findings (clearly distinct from observations)
+      const mlText = anoms.length
+        ? anoms.map(a => `ML observation — Detector: ${a.detector} · Pattern: ${a.type} · Anomaly score: ${Number(a.score).toFixed(3)}${a.detection_latency_ms != null ? ` · Detect latency: ${a.detection_latency_ms}ms` : ""}`).join("\n")
+        : "No ML anomaly record persisted for this incident (this indicates absence of a recorded ML observation, not a forecast).";
+      const s2 = step(anoms.length ? "s-warn" : "s-muted", "2. ML Findings (Anomaly Detection — Not Forecasting)", badge(anoms.length ? "observed" : "none"),
+        ev.metrics && Object.keys(ev.metrics).length
+          ? `${mlText}\nInput metrics snapshot: ${JSON.stringify(ev.metrics)}`
+          : mlText);
+
+      // 3. AI Diagnosis
+      const s3 = dec
+        ? step("", "3. AI Diagnosis & Recommendation", badge(dec.recommender_source),
+            `Root cause: ${dec.diagnosed_root_cause} (confidence: ${Number(dec.confidence).toFixed(2)})\nModel/source: ${dec.recommender_source}${dec.model_name ? " / " + dec.model_name : ""}\nRecommended action: ${dec.recommended_action}\nReasoning: ${dec.reasoning || "—"}`)
+        : step("s-muted", "3. AI Diagnosis & Recommendation", badge("pending"), "No diagnosis record persisted yet.");
+
+      // 4. Safety Evaluation + operator controls
+      let s4Node;
+      if (dec) {
+        const parts = [
+          el("div", {}, `Safety approved: ${dec.safety_approved ? "yes" : "no"} · Approval: ${dec.approval_status}${dec.approved_by ? " (" + dec.approved_by + ")" : ""}`),
+          el("div", {}, `Policy reasons: ${(dec.safety_reasons || []).join("; ") || "—"}`),
+        ];
+        if ((dec.risks || []).length) parts.push(el("div", {}, `Risks: ${dec.risks.join("; ")}`));
+        if (dec.execution_status === "not_executed" && dec.safety_approved && dec.approval_status === "pending") {
+          parts.push(el("div", { style: "margin-top:8px;display:flex;gap:6px;" }, [
+            el("button", { className: "small", onClick: () => approveDec(dec.id, dec.recommendation_fingerprint) }, "Approve"),
+            el("button", { className: "danger small", onClick: () => rejectDec(dec.id) }, "Reject"),
+          ]));
+        } else if (dec.execution_status === "not_executed" && dec.approval_status === "approved" && AUTH_TOKENS[dec.id]) {
+          parts.push(el("div", { style: "margin-top:8px;" }, [
+            el("button", { className: "small", onClick: () => execDec(dec.id, dec.recommendation_fingerprint) }, "Execute Authorized Action"),
+          ]));
         }
-        return el("tr", {}, [
-          el("td", {}, `#${Number(d.id)} (Inc #${Number(d.incident_id)})`),
-          el("td", {}, d.target_service),
-          el("td", {}, [d.diagnosed_root_cause, el("br"), el("small", { style: "color:var(--muted)" }, `${d.recommender_source}${d.model_name ? " / " + d.model_name : ""}`)]),
-          el("td", {}, el("code", {}, d.recommended_action)),
-          el("td", {}, [badge(d.safety_approved ? "approved" : "rejected"), el("br"), el("small", {}, (d.safety_reasons || []).join("; "))]),
-          el("td", {}, [badge(d.approval_status), " / ", badge(d.execution_status), " / ", badge(d.app_verification_status || "n/a")]),
-          el("td", {}, ctrls),
-        ]);
-      });
-      mount("decisions-container", mkTable(["ID", "Target", "Diagnosis", "Action", "Safety", "Approval / Exec / Verify", "Controls"], rows));
+        s4Node = step(dec.safety_approved ? "s-ok" : "s-err", "4. Safety Evaluation & Authorization", badge(dec.safety_approved ? "approved" : "rejected"), parts);
+      } else {
+        s4Node = step("s-muted", "4. Safety Evaluation & Authorization", badge("pending"), "Awaiting diagnosis.");
+      }
+
+      // 5. Recovery Execution
+      const s5 = hist
+        ? step(hist.outcome === "success" ? "s-ok" : "s-err", "5. Recovery Execution", badge(hist.outcome),
+            `Action: ${hist.action} (attempt #${hist.attempt})\nTarget: ${hist.target || "—"}\nStarted: ${fmtTime(hist.started_at)} · Completed: ${fmtTime(hist.completed_at)}\nDetails: ${hist.details || "—"}`)
+        : step("s-muted", "5. Recovery Execution", badge(dec ? dec.execution_status : "not_executed"), "No execution recorded.");
+
+      // 6. Verification
+      let vContent = "No application-level verification data recorded.";
+      let vStatus = "pending";
+      if (av) {
+        vStatus = av.status || (av.verified ? "passed" : "failed");
+        const checkLines = Object.entries(checks).map(([k, v]) => `${k}: ${v === true ? "PASS" : (v === false ? "FAIL" : String(v))}`);
+        vContent = `Summary: ${av.summary || "—"}${checkLines.length ? "\n" + checkLines.join(" · ") : ""}`;
+      } else if (hist && hist.verification_status) {
+        vStatus = hist.verification_status;
+        vContent = `Verification status: ${hist.verification_status}`;
+      }
+      const s6 = step(vStatus === "passed" ? "s-ok" : (vStatus === "inconclusive" ? "s-warn" : (vStatus === "failed" ? "s-err" : "s-muted")),
+        "6. Application-Level Verification", badge(vStatus), vContent);
+
+      // 7. Final Outcome
+      const outcomeCls = inc.status === "resolved" ? "s-ok" : (inc.status === "failed" ? "s-err" : "s-warn");
+      const otherNote = otherDecs.length
+        ? `\nOther recorded (non-linked) decisions for audit: ${otherDecs.map(d => `#${d.id} ${d.recommended_action} [${d.safety_approved ? "safety:ok" : "safety:rejected"}, exec:${d.execution_status}]`).join(" | ")}`
+        : "";
+      const s7 = step(outcomeCls, "7. Final Outcome", badge(inc.status),
+        `Status: ${inc.status}${inc.resolved_at ? `\nResolved at: ${fmtTime(inc.resolved_at)}` : "\nNot resolved — incident remains active or escalated."}${otherNote}`);
+
+      return el("div", { className: "timeline" }, [s1, s2, s3, s4Node, s5, s6, s7]);
     }
 
-    function renderHistory(list) {
-      if (!list.length) { mount("history-container", el("div", { className: "empty" }, "No recovery executions recorded yet.")); return; }
-      const rows = list.map(h => el("tr", {}, [
+    function renderIncidents() {
+      const list = STATE.incidents;
+      if (!list.length) { mount("inc-sub-all", el("div", { className: "empty" }, "No incidents recorded for this tenant.")); return; }
+      mount("inc-sub-all", list.map(inc => {
+        const isOpen = EXPANDED_INCIDENT === inc.id;
+        return el("div", { className: "inc-item" }, [
+          el("div", { className: "inc-row", onClick: () => { EXPANDED_INCIDENT = isOpen ? null : inc.id; renderIncidents(); } }, [
+            el("div", { className: "inc-meta" }, [
+              el("strong", {}, `#${Number(inc.id)}`),
+              el("span", {}, inc.affected_service),
+              el("code", {}, inc.failure_type),
+              badge(inc.severity),
+              badge(inc.status),
+            ]),
+            el("div", { style: "color:var(--muted);font-size:0.78rem;" }, `${fmtTime(inc.detected_at)}  ${isOpen ? "▾" : "▸"}`),
+          ]),
+          isOpen ? el("div", { className: "inc-body" }, buildTimeline(inc)) : null,
+        ]);
+      }));
+    }
+
+    function renderHistory() {
+      const list = STATE.history;
+      if (!list.length) { mount("inc-sub-history", el("div", { className: "empty" }, "No recovery executions recorded yet.")); return; }
+      mount("inc-sub-history", mkTable(["ID", "Service", "Action", "Target", "Outcome", "App Verify", "Details", "Started"], list.map(h => el("tr", { style: "cursor:pointer", onClick: () => openIncidentJourney(h.incident_id) }, [
         el("td", {}, `#${Number(h.id)} (Inc #${Number(h.incident_id)})`),
         el("td", {}, h.affected_service),
         el("td", {}, `${h.action} (#${Number(h.attempt)})`),
-        el("td", {}, h.target || "-"),
+        el("td", {}, h.target || "—"),
         el("td", {}, badge(h.outcome)),
         el("td", {}, badge(h.verification_status || "n/a")),
-        el("td", {}, h.details || "-"),
-        el("td", {}, h.started_at ? new Date(h.started_at).toLocaleString() : "-"),
-      ]));
-      mount("history-container", mkTable(["ID", "Service", "Action", "Target", "Outcome", "App Verify", "Details", "Started"], rows));
+        el("td", {}, h.details || "—"),
+        el("td", {}, fmtTime(h.started_at)),
+      ]))));
     }
 
-    function renderEscalations(list) {
-      if (!list.length) { mount("escalations-container", el("div", { className: "empty" }, "No escalations.")); return; }
-      const rows = list.map(e => {
-        const btns = [];
-        if (e.status === "open") btns.push(el("button", { onClick: () => ackEsc(e.id) }, "Acknowledge"));
+    function renderEscalations() {
+      const list = STATE.escalations;
+      if (!list.length) { mount("inc-sub-escalations", el("div", { className: "empty" }, "No escalations recorded.")); return; }
+      const notifBadge = e => {
+        const st = String(e.notification_status || "unknown").toLowerCase();
+        if (st === "unconfigured") return el("span", { className: "badge b-muted", title: e.notification_reference || "No tenant recipient configured" }, "unconfigured (not sent)");
+        return badge(st);
+      };
+      const table = mkTable(["ID", "Team", "Service", "Severity", "Status", "Assigned", "Notification", "Actions"], list.map(e => {
+        const btns = [el("button", { className: "secondary small", onClick: () => openEscalationDetail(e.id) }, "Inspect")];
+        if (e.status === "open") btns.push(el("button", { className: "small", onClick: () => ackEsc(e.id) }, "Ack"));
         if (e.status !== "resolved") {
-          btns.push(el("button", { className: "secondary", onClick: () => assignEsc(e.id) }, "Assign"));
-          btns.push(el("button", { onClick: () => resolveEsc(e.id) }, "Resolve"));
-        } else {
-          btns.push("-");
+          btns.push(el("button", { className: "secondary small", onClick: () => investigateEsc(e.id) }, "Investigate"));
+          btns.push(el("button", { className: "secondary small", onClick: () => assignEsc(e.id) }, "Assign"));
+          btns.push(el("button", { className: "small", onClick: () => resolveEsc(e.id) }, "Resolve"));
         }
         return el("tr", {}, [
-          el("td", {}, `#${Number(e.id)} (Inc #${Number(e.incident_id)})`),
+          el("td", {}, el("a", { href: "#", onClick: ev => { ev.preventDefault(); openIncidentJourney(e.incident_id); } }, `#${Number(e.id)} (Inc #${Number(e.incident_id)})`)),
           el("td", {}, e.team),
           el("td", {}, e.target_service),
           el("td", {}, badge(e.severity)),
           el("td", {}, badge(e.status)),
-          el("td", {}, e.assigned_to || "-"),
-          el("td", {}, badge(e.notification_status)),
-          el("td", {}, btns),
+          el("td", {}, e.assigned_to || "—"),
+          el("td", {}, notifBadge(e)),
+          el("td", { style: "display:flex;gap:4px;flex-wrap:wrap;" }, btns),
         ]);
-      });
-      mount("escalations-container", mkTable(["ID", "Team", "Service", "Severity", "Status", "Assigned", "Notify", "Actions"], rows));
+      }));
+      const nodes = [table];
+      if (SELECTED_ESCALATION && ESCALATION_DETAIL && ESCALATION_DETAIL.escalation && ESCALATION_DETAIL.escalation.id === SELECTED_ESCALATION) {
+        const d = ESCALATION_DETAIL;
+        const esc = d.escalation;
+        const inc = d.incident || {};
+        const decRows = (d.decisions || []).map(dec => {
+          const ctrl = [];
+          if (dec.safety_approved && dec.approval_status === "pending" && dec.execution_status === "not_executed") {
+            ctrl.push(el("button", { className: "small", onClick: () => approveDec(dec.id, dec.recommendation_fingerprint) }, "Approve"));
+            ctrl.push(el("button", { className: "danger small", onClick: () => rejectDec(dec.id) }, "Reject"));
+          } else if (dec.safety_approved && dec.approval_status === "approved" && AUTH_TOKENS[dec.id] && dec.execution_status === "not_executed") {
+            ctrl.push(el("button", { className: "small", onClick: () => remediateEsc(esc.id, dec.id, dec.recommendation_fingerprint) }, "Execute via Coordinator"));
+          } else if (!dec.safety_approved) {
+            ctrl.push(el("span", { style: "font-size:0.74rem;color:#f87171;" }, "Blocked (safety rejected)"));
+          } else {
+            ctrl.push("—");
+          }
+          return el("tr", {}, [
+            el("td", {}, `#${Number(dec.id)}`),
+            el("td", {}, dec.diagnosed_root_cause),
+            el("td", {}, el("code", {}, dec.recommended_action)),
+            el("td", {}, badge(dec.safety_approved ? "approved" : "rejected")),
+            el("td", {}, [badge(dec.approval_status), " / ", badge(dec.execution_status)]),
+            el("td", {}, ctrl),
+          ]);
+        });
+        const auditRows = (d.audit_logs || []).map(a => el("tr", {}, [
+          el("td", {}, fmtTime(a.created_at)),
+          el("td", {}, el("code", {}, a.event_type)),
+          el("td", {}, a.actor),
+          el("td", {}, a.details || "—"),
+        ]));
+        nodes.push(el("div", { className: "card", style: "margin-top:16px;margin-bottom:0;" }, [
+          el("div", { className: "card-head" }, [
+            el("h2", {}, `Escalation #${Number(esc.id)} — Incident #${Number(esc.incident_id)} (${esc.target_service})`),
+            el("button", { className: "secondary small", onClick: () => { SELECTED_ESCALATION = null; ESCALATION_DETAIL = null; renderEscalations(); } }, "Close"),
+          ]),
+          el("div", { className: "kv-grid", style: "margin-bottom:14px;" }, [
+            el("div", { className: "kv" }, [el("small", {}, "Status"), badge(esc.status)]),
+            el("div", { className: "kv" }, [el("small", {}, "Incident State"), badge(inc.status || "unknown")]),
+            el("div", { className: "kv" }, [el("small", {}, "Notification"), notifBadge(esc)]),
+            el("div", { className: "kv" }, [el("small", {}, "Human Verification"), badge(esc.human_verification_status || "pending")]),
+            el("div", { className: "kv" }, [el("small", {}, "Assigned To"), esc.assigned_to || "—"]),
+            el("div", { className: "kv" }, [el("small", {}, "Resolved By"), esc.resolved_by || "—"]),
+          ]),
+          el("h2", { style: "margin-bottom:8px;" }, "Decisions & Authorized Remediation"),
+          decRows.length ? mkTable(["ID", "Root Cause", "Action", "Safety", "Approval / Exec", "Action"], decRows) : el("div", { className: "empty" }, "No decisions linked to this incident."),
+          el("h2", { style: "margin:16px 0 8px;" }, "Timestamped Audit Trail"),
+          auditRows.length ? mkTable(["Timestamp", "Event", "Actor", "Details"], auditRows) : el("div", { className: "empty" }, "No audit entries recorded."),
+        ]));
+      }
+      mount("inc-sub-escalations", nodes);
     }
 
-    function renderPolicy(p) {
+    async function openEscalationDetail(id) {
+      SELECTED_ESCALATION = Number(id);
+      ESCALATION_DETAIL = await api(`/dashboard/api/escalations/${id}`);
+      renderEscalations();
+    }
+    async function investigateEsc(id) {
+      const note = prompt("Investigation note (optional):") || "";
+      await api(`/dashboard/api/escalations/${id}/investigate`, { method: "POST", body: JSON.stringify({ status: "investigating", note }) });
+      if (SELECTED_ESCALATION === id) ESCALATION_DETAIL = await api(`/dashboard/api/escalations/${id}`);
+      await refreshAll();
+    }
+    async function remediateEsc(escId, decId, fp) {
+      await api(`/dashboard/api/escalations/${escId}/remediate`, { method: "POST", body: JSON.stringify({ decision_id: decId, fingerprint: fp, authorization_token: AUTH_TOKENS[decId] }) });
+      delete AUTH_TOKENS[decId];
+      if (SELECTED_ESCALATION === escId) ESCALATION_DETAIL = await api(`/dashboard/api/escalations/${escId}`);
+      await refreshAll();
+    }
+
+    function renderPolicy() {
+      const p = STATE.policies; if (!p) return;
       document.getElementById("pol-autonomy").checked = !!p.autonomy_enabled;
       document.getElementById("pol-kill").checked = !!p.kill_switch;
       document.getElementById("pol-cooldown").value = p.cooldown_seconds ?? 60;
       document.getElementById("pol-retries").value = p.max_retries ?? 2;
       document.getElementById("pol-replicas").value = p.max_replicas ?? 5;
       document.getElementById("pol-pairs").value = (p.enabled_pairs || []).join(", ");
+
+      const bounds = p.server_limits || {};
+      const items = [
+        ["Risk Policy", "Deterministic table keyed by (fault, action, target)"],
+        ["Authorization", "Single-use, short-lived, evidence-fingerprint-bound"],
+        ["Cooldown Bounds", `${bounds.min_cooldown_seconds ?? 30}s – ${bounds.max_cooldown_seconds ?? 3600}s`],
+        ["Retry Hard Cap", `Max ${bounds.max_retries ?? 2} failed attempts per incident`],
+        ["Replica Hard Cap", `Max ${bounds.max_replicas ?? 5} replicas`],
+        ["Escalation Rule", "Unlisted, unsafe, or inconclusive cases escalate via Notification Service"],
+      ];
+      mount("pol-ref", items.map(([k, v]) => el("div", { className: "kv" }, [el("small", {}, k), v])));
     }
 
-    function renderLabStatus(lab) {
+    function renderLabStatus() {
+      const lab = STATE.lab; if (!lab) return;
       const hb = lab.worker_heartbeats || {};
-      const box = el("div", { className: "grid" }, [
-        el("div", { className: "stat" }, [el("div", { className: "label" }, "Environment"), el("div", { className: "val", style: "font-size:1.1rem" }, lab.app_env || "unknown")]),
-        el("div", { className: "stat" }, [el("div", { className: "label" }, "Simulation Allowed"), el("div", { className: "val", style: "font-size:1.1rem" }, badge(lab.simulation_allowed ? "ready" : "blocked"))]),
-        el("div", { className: "stat" }, [el("div", { className: "label" }, "Worker Heartbeat"), el("div", { className: "val", style: "font-size:1.1rem" }, badge(hb.status || "unknown"))]),
-        el("div", { className: "stat" }, [el("div", { className: "label" }, "Healthy Workers"), el("div", { className: "val", style: "font-size:1.1rem" }, String((hb.healthy_workers || []).length))]),
+      mount("lab-status", [
+        el("div", { className: "kpi" }, [el("div", { className: "label" }, "Environment"), el("div", { className: "val", style: "font-size:1.1rem" }, lab.app_env || "unknown")]),
+        el("div", { className: "kpi" }, [el("div", { className: "label" }, "Simulation Allowed"), el("div", { className: "val", style: "font-size:1.1rem" }, badge(lab.simulation_allowed ? "ready" : "blocked"))]),
+        el("div", { className: "kpi" }, [el("div", { className: "label" }, "Worker Heartbeat"), el("div", { className: "val", style: "font-size:1.1rem" }, badge(hb.status || "unknown"))]),
+        el("div", { className: "kpi" }, [el("div", { className: "label" }, "Healthy Workers"), el("div", { className: "val", style: "font-size:1.1rem" }, String((hb.healthy_workers || []).length))]),
       ]);
-      mount("lab-status", box);
     }
 
     async function approveDec(id, fp) {
@@ -447,12 +1169,16 @@
     }
     async function ackEsc(id) { await api(`/dashboard/api/escalations/${id}/acknowledge`, { method: "POST" }); await refreshAll(); }
     async function assignEsc(id) {
-      const assignee = prompt("Assign to engineer:");
-      if (!assignee) return;
+      const assignee = prompt("Assign to engineer:"); if (!assignee) return;
       await api(`/dashboard/api/escalations/${id}/assign`, { method: "POST", body: JSON.stringify({ assignee }) });
       await refreshAll();
     }
-    async function resolveEsc(id) { await api(`/dashboard/api/escalations/${id}/resolve`, { method: "POST" }); await refreshAll(); }
+    async function resolveEsc(id) {
+      const note = prompt("Resolution note (requires verified recovery):") || "";
+      await api(`/dashboard/api/escalations/${id}/resolve`, { method: "POST", body: JSON.stringify({ note }) });
+      if (SELECTED_ESCALATION === id) ESCALATION_DETAIL = await api(`/dashboard/api/escalations/${id}`);
+      await refreshAll();
+    }
 
     async function savePolicy() {
       const msg = document.getElementById("pol-msg");
@@ -476,7 +1202,9 @@
 
     async function triggerLab() {
       const out = document.getElementById("lab-output");
+      const sum = document.getElementById("lab-summary");
       out.textContent = "Running controlled failure & recovery pipeline...";
+      sum.replaceChildren();
       try {
         const res = await api("/dashboard/api/lab/trigger", {
           method: "POST",
@@ -487,6 +1215,18 @@
           }),
         });
         out.textContent = JSON.stringify(res, null, 2);
+        const incId = (res.recovery_pipeline && res.recovery_pipeline.incident_id) || (res.simulation && res.simulation.incident_id);
+        const pipe = res.recovery_pipeline || {};
+        if (incId) {
+          sum.replaceChildren(el("div", { className: "toggle-row" }, [
+            el("div", {}, [
+              el("strong", {}, `Incident #${Number(incId)} — `),
+              badge(pipe.status || "recorded"),
+              pipe.app_verification ? el("span", { style: "margin-left:8px;font-size:0.8rem;color:var(--muted);" }, `App verify: ${pipe.app_verification.status || (pipe.app_verification.verified ? "passed" : "failed")}`) : null,
+            ]),
+            el("button", { className: "small", onClick: () => openIncidentJourney(incId) }, "View Incident Journey →"),
+          ]));
+        }
         await refreshAll();
       } catch (e) { out.textContent = "Error: " + e.message; }
     }
@@ -501,13 +1241,13 @@
     }
 
     function initApp() {
-      document.getElementById("login-card").classList.add("hidden");
-      document.getElementById("user-bar").classList.remove("hidden");
+      document.getElementById("landing-page").classList.add("hidden");
       document.getElementById("app").classList.remove("hidden");
       refreshAll();
     }
 
     if (TOKEN) initApp();
+    else loadPublicHealth();
   </script>
 </body>
 </html>

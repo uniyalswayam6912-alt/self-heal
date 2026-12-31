@@ -910,3 +910,226 @@ def test_rbac_manifest_persists_self_heal_recovery_coordinator_role_and_binding(
     binding = bindings["self-heal-recovery-coordinator"]
     assert binding["roleRef"]["name"] == "self-heal-recovery-coordinator"
     assert binding["subjects"] == [{"kind": "ServiceAccount", "name": "default", "namespace": "self-heal"}]
+
+
+def test_safety_rejected_decision_cannot_execute_even_if_marked_approved(tmp_path):
+    """Regression for incident 65 timeline confusion: a decision with safety_approved=False
+    (e.g., unknown / insufficient_evidence) must be denied immediately by execute_approved_decision
+    even if approval_status=='approved' and a token is supplied."""
+    import json
+    from datetime import datetime, timezone
+    from pathlib import Path
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from backend.observability.incidents import (
+        IncidentRecord,
+        ObservabilityBase,
+        RecoveryDecisionRecord,
+    )
+    from backend.recovery_coordinator.coordinator import RecoveryCoordinator
+    from backend.recovery_coordinator.policies import PolicyConfig
+    from backend.recovery_intelligence.recommender import RecoveryRecommendation
+    from backend.recovery_intelligence.safeguards import issue_authorization
+    from backend.recovery_intelligence.service import execute_approved_decision
+
+    db_url = f"sqlite:///{tmp_path}/safety_reject.db"
+    engine = create_engine(db_url, connect_args={"check_same_thread": False})
+    ObservabilityBase.metadata.create_all(engine)
+    sf = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    now = datetime.now(timezone.utc)
+    called = []
+
+    with sf() as db:
+        inc = IncidentRecord(
+            failure_type="worker_or_process_crash",
+            severity="high",
+            affected_service="background-job-worker",
+            status="open",
+            tenant_id="showcase",
+            detected_at=now,
+        )
+        db.add(inc)
+        db.commit()
+        db.refresh(inc)
+        inc_id = inc.id
+
+        rec_fp = RecoveryRecommendation(
+            diagnosed_root_cause="insufficient_evidence",
+            recommended_action="unknown",
+            target_service="background-job-worker",
+            requested_replicas=None,
+            confidence=0.0,
+            reasoning="LLM_API_KEY is not configured; escalating",
+            supporting_evidence=[],
+            recommender_source="llm",
+            model_name="gpt-4o-mini",
+            evidence_fingerprint="fp-reject",
+        ).fingerprint(inc_id)
+
+        dec = RecoveryDecisionRecord(
+            incident_id=inc_id,
+            tenant_id="showcase",
+            recommender_source="llm",
+            model_name="gpt-4o-mini",
+            evidence_json=json.dumps({}),
+            evidence_fingerprint="fp-reject",
+            diagnosed_root_cause="insufficient_evidence",
+            recommended_action="unknown",
+            target_service="background-job-worker",
+            requested_replicas=None,
+            confidence=0.0,
+            reasoning="LLM_API_KEY is not configured; escalating",
+            recommendation_fingerprint=rec_fp,
+            safety_approved=False,
+            safety_reasons_json=json.dumps(["'unknown' is a triage decision, not an executable recovery action."]),
+            approval_status="approved",
+            approved_by="human:attacker",
+            approved_at=now,
+            approved_fingerprint=rec_fp,
+        )
+        db.add(dec)
+        db.commit()
+        db.refresh(dec)
+        dec_id = dec.id
+
+        auth = issue_authorization(
+            db,
+            decision_id=dec_id,
+            incident_id=inc_id,
+            action="unknown",
+            target_service="background-job-worker",
+            requested_replicas=None,
+            evidence_fingerprint="fp-reject",
+            risk_policy_version="v1",
+            risk_level="high",
+            authorized_by="human:attacker",
+            tenant_id="showcase",
+        )
+        auth_token = auth.raw_token
+
+    class _NeverCallK8s:
+        namespace = "self-heal"
+        def restart_pod(self, *a, **kw):
+            called.append("restart_pod")
+            raise AssertionError("Safety-rejected decision must never call Kubernetes")
+
+    coordinator = RecoveryCoordinator(
+        session_factory=sf,
+        k8s_client=_NeverCallK8s(),
+        policy_config=PolicyConfig(cooldown_seconds=60, max_retries=2, max_replicas=5, min_replicas=1),
+    )
+
+    result = execute_approved_decision(
+        decision_id=dec_id,
+        session_factory=sf,
+        coordinator=coordinator,
+        authorization_token=auth_token,
+    )
+    assert result["status"] == "denied"
+    assert "safety" in result["reason"].lower()
+    assert called == []
+
+    # UI must link the timeline decision by recovery_history_id, not blindly grab newest row
+    html = Path("backend/dashboard/static/index.html").read_text(encoding="utf-8")
+    assert "d.recovery_history_id === hist.id" in html
+    assert "recovery_history_id" in Path("backend/dashboard/router.py").read_text(encoding="utf-8")
+
+
+def test_worker_crash_heartbeat_signal_vs_normal_telemetry_and_ml_reporting(tmp_path):
+    """Rule baseline must detect degraded/unhealthy worker heartbeats independently when
+    Prometheus metrics are empty, without forcing or fabricating LogisticAnomalyDetector scores,
+    and must stay normal on healthy telemetry."""
+    import json
+    from datetime import datetime, timezone
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import sessionmaker
+    from backend.observability.incidents import AnomalyFinding, IncidentRecord, ObservabilityBase
+    from backend.recovery_intelligence.anomaly import RuleAnomalyDetector, get_trained_anomaly_detector
+    from backend.recovery_intelligence.service import recommend_for_incident
+
+    # 1. Normal telemetry stays normal
+    normal = RuleAnomalyDetector().predict(
+        metrics={},
+        k8s_state={"replicas": 2, "ready_replicas": 2},
+        app_signals={"worker_heartbeats": {"status": "healthy", "healthy_workers": ["w1", "w2"], "stale_workers": []}},
+    )
+    assert normal.is_anomaly is False
+    assert normal.score == 0.0
+    assert normal.anomaly_type == "normal"
+
+    # 2. Degraded worker heartbeat triggers independent rule signal; ML model is not fabricated
+    degraded_hb = {"status": "degraded", "healthy_workers": ["w1"], "stale_workers": ["w2"]}
+    rule_crash = RuleAnomalyDetector().predict(
+        metrics={},
+        k8s_state={"replicas": 2, "ready_replicas": 2},
+        app_signals={"worker_heartbeats": degraded_hb},
+    )
+    assert rule_crash.is_anomaly is True
+    assert rule_crash.detector_source == "rule_baseline"
+    assert rule_crash.anomaly_type == "worker_heartbeat_degraded"
+    assert rule_crash.score == 0.75
+
+    ml_crash = get_trained_anomaly_detector().predict(
+        metrics={},
+        k8s_state={"replicas": 2, "ready_replicas": 2},
+        app_signals={"worker_heartbeats": degraded_hb},
+    )
+    assert ml_crash.detector_source == "ml_model"
+    assert ml_crash.is_anomaly is False  # ML model was not trained on heartbeat feature; not fabricated
+
+    # 3. evaluate_incident persists worker_heartbeat_degraded with heartbeat snapshot and deduplicates
+    db_url = f"sqlite:///{tmp_path}/anom_dedup.db"
+    engine = create_engine(db_url, connect_args={"check_same_thread": False})
+    ObservabilityBase.metadata.create_all(engine)
+    sf = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    with sf() as db:
+        inc = IncidentRecord(
+            failure_type="worker_or_process_crash",
+            severity="high",
+            affected_service="background-job-worker",
+            status="open",
+            tenant_id="showcase",
+            detected_at=datetime.now(timezone.utc),
+        )
+        db.add(inc)
+        db.commit()
+        db.refresh(inc)
+        inc_id = inc.id
+
+    recommend_for_incident(
+        incident_id=inc_id,
+        session_factory=sf,
+        metrics_override={},
+        k8s_state_override={"replicas": 2, "ready_replicas": 2, "available_replicas": 2},
+        app_signals_override={
+            "worker_heartbeats": degraded_hb,
+            "worker_heartbeats_healthy": False,
+            "postgres_healthy": True,
+            "redis_healthy": True,
+            "kafka_healthy": True,
+        },
+        allow_rule_fallback=True,
+    )
+    recommend_for_incident(
+        incident_id=inc_id,
+        session_factory=sf,
+        metrics_override={},
+        k8s_state_override={"replicas": 2, "ready_replicas": 2, "available_replicas": 2},
+        app_signals_override={
+            "worker_heartbeats": degraded_hb,
+            "worker_heartbeats_healthy": False,
+            "postgres_healthy": True,
+            "redis_healthy": True,
+            "kafka_healthy": True,
+        },
+        allow_rule_fallback=True,
+    )
+
+    with sf() as db:
+        rows = db.scalars(select(AnomalyFinding).where(AnomalyFinding.incident_id == inc_id)).all()
+    assert len(rows) == 1
+    assert rows[0].detector_source == "rule_baseline"
+    assert rows[0].anomaly_type == "worker_heartbeat_degraded"
+    assert rows[0].is_anomaly is True
+    snap = json.loads(rows[0].metrics_json)
+    assert snap["worker_heartbeats"] == {"status": "degraded", "healthy_count": 1, "stale_count": 1}

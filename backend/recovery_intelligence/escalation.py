@@ -291,6 +291,15 @@ def create_escalation(
             notif_status, notif_ref = dispatcher(user_id or 0, recipient_email, title, body)
         esc.notification_status = notif_status
         esc.notification_reference = notif_ref
+        db.add(
+            EscalationAuditLog(
+                escalation_id=esc.id,
+                tenant_id=effective_tenant,
+                event_type="notification_dispatch",
+                actor="system:notification_service",
+                details=f"status={notif_status} ref={notif_ref}",
+            )
+        )
         db.commit()
         db.refresh(esc)
         return esc
@@ -362,6 +371,44 @@ def assign_escalation(
         db.close()
 
 
+def update_escalation_investigation(
+    escalation_id: int,
+    tenant_id: str,
+    status: str,
+    actor: str,
+    session_factory,
+    note: str = "",
+) -> EscalationRecord:
+    allowed = {"acknowledged", "investigating"}
+    norm_status = (status or "").strip().lower()
+    if norm_status not in allowed:
+        raise ValueError(f"Unsupported investigation status '{status}'. Allowed: {sorted(allowed)}")
+    db = session_factory()
+    try:
+        esc = _get_tenant_escalation(db, escalation_id, tenant_id)
+        if esc.status == "resolved":
+            raise ValueError("Cannot update investigation status on a resolved escalation")
+        esc.status = norm_status
+        if esc.acknowledged_by is None:
+            esc.acknowledged_by = actor.strip()
+            esc.acknowledged_at = datetime.now(timezone.utc)
+        detail = f"Status set to {norm_status}" + (f": {note.strip()[:500]}" if note.strip() else "")
+        db.add(
+            EscalationAuditLog(
+                escalation_id=esc.id,
+                tenant_id=tenant_id,
+                event_type="investigation_updated",
+                actor=actor.strip(),
+                details=detail,
+            )
+        )
+        db.commit()
+        db.refresh(esc)
+        return esc
+    finally:
+        db.close()
+
+
 def resolve_escalation(
     escalation_id: int,
     tenant_id: str,
@@ -370,12 +417,14 @@ def resolve_escalation(
     post_evidence: OperationalEvidence | None = None,
     pod_ready: bool = True,
     pre_evidence: OperationalEvidence | None = None,
+    resolution_note: str = "",
+    verified_status: str | None = None,
 ) -> EscalationRecord:
     """Resolve escalation and optionally verify human-assisted recovery outcome."""
     db = session_factory()
     try:
         esc = _get_tenant_escalation(db, escalation_id, tenant_id)
-        verification_status = "unverified"
+        verification_status = verified_status or "unverified"
         if post_evidence is not None:
             outcome = verify_application_outcome(post_evidence, pod_ready=pod_ready, pre_evidence=pre_evidence)
             verification_status = outcome.status
@@ -405,13 +454,14 @@ def resolve_escalation(
             incident.status = "resolved"
             incident.resolved_at = now
 
+        note_suffix = f" | note={resolution_note.strip()[:500]}" if resolution_note.strip() else ""
         db.add(
             EscalationAuditLog(
                 escalation_id=esc.id,
                 tenant_id=tenant_id,
                 event_type="resolved",
                 actor=actor.strip(),
-                details=f"Resolved (human_verification_status={verification_status})",
+                details=f"Resolved (human_verification_status={verification_status}){note_suffix}",
             )
         )
         db.commit()

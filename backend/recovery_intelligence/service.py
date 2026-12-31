@@ -190,7 +190,12 @@ def recommend_for_incident(
             evidence.k8s_state,
             evidence.app_signals,
         )
-        chosen_pred = ml_pred if ml_pred.is_anomaly else rule_pred
+        if ml_pred is not None and ml_pred.is_anomaly:
+            chosen_pred = ml_pred
+        elif rule_pred is not None and rule_pred.is_anomaly:
+            chosen_pred = rule_pred
+        else:
+            chosen_pred = ml_pred if ml_pred is not None else rule_pred
         evidence = replace(
             evidence,
             ml_findings={
@@ -255,20 +260,37 @@ def recommend_for_incident(
 
         if chosen_pred is not None:
             try:
-                db.add(
-                    AnomalyFinding(
-                        tenant_id=tenant_id or "default",
-                        affected_service=evidence.affected_service,
-                        detector_source=chosen_pred.detector_source,
-                        anomaly_score=chosen_pred.score,
-                        is_anomaly=chosen_pred.is_anomaly,
-                        anomaly_type=chosen_pred.anomaly_type,
-                        metrics_json=json.dumps(evidence.metrics, default=str),
-                        detection_latency_ms=chosen_pred.detection_latency_ms,
-                        incident_id=incident_id,
+                snap = dict(evidence.metrics or {})
+                hb = (evidence.app_signals or {}).get("worker_heartbeats")
+                if isinstance(hb, dict) and hb:
+                    snap["worker_heartbeats"] = {
+                        "status": hb.get("status"),
+                        "healthy_count": len(hb.get("healthy_workers") or []),
+                        "stale_count": len(hb.get("stale_workers") or []),
+                    }
+                dup = db.scalar(
+                    select(AnomalyFinding).where(
+                        AnomalyFinding.incident_id == incident_id,
+                        AnomalyFinding.detector_source == chosen_pred.detector_source,
+                        AnomalyFinding.anomaly_type == chosen_pred.anomaly_type,
+                        AnomalyFinding.anomaly_score == chosen_pred.score,
                     )
                 )
-                db.commit()
+                if dup is None:
+                    db.add(
+                        AnomalyFinding(
+                            tenant_id=tenant_id or "default",
+                            affected_service=evidence.affected_service,
+                            detector_source=chosen_pred.detector_source,
+                            anomaly_score=chosen_pred.score,
+                            is_anomaly=chosen_pred.is_anomaly,
+                            anomaly_type=chosen_pred.anomaly_type,
+                            metrics_json=json.dumps(snap, default=str),
+                            detection_latency_ms=chosen_pred.detection_latency_ms,
+                            incident_id=incident_id,
+                        )
+                    )
+                    db.commit()
             except Exception:
                 db.rollback()
 
@@ -371,6 +393,9 @@ def execute_approved_decision(
         record = db.get(RecoveryDecisionRecord, decision_id)
         if record is None:
             raise ValueError(f"Decision {decision_id} not found")
+
+        if not record.safety_approved:
+            return {"decision_id": decision_id, "status": "denied", "reason": "Decision was rejected by deterministic safety validation."}
 
         if record.approval_status != "approved" or not record.approved_fingerprint:
             return {"decision_id": decision_id, "status": "denied", "reason": "Explicit authorization is required."}

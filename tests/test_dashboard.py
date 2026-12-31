@@ -640,3 +640,164 @@ def test_lab_worker_crash_auto_recover_executes_when_restricted_autonomy_enabled
     )
     assert res_pg.status_code == 200
     assert res_pg.json()["recovery_pipeline"]["status"] == "escalated"
+
+
+def test_dashboard_redesign_public_health_and_monitoring(dashboard_client, db_session_factory, monkeypatch):
+    client, secret = dashboard_client
+
+    # Public HTML contains redesigned landing screen + exactly 6 main nav sections
+    html = client.get("/dashboard").text
+    assert "Intelligent. Autonomous." in html
+    assert "Detect · Diagnose · Recover · Verify" in html
+    for section in ("Overview", "Monitoring", "Services", "Incidents &amp; Recovery", "Recovery Lab", "Policies &amp; Settings"):
+        assert section in html
+
+    # Unauthenticated public-health returns aggregate status only
+    pub = client.get("/dashboard/api/public-health")
+    assert pub.status_code == 200
+    pub_body = pub.json()
+    assert pub_body["status"] in {"online", "degraded", "offline"}
+    assert pub_body["total_count"] == 6
+    assert "tenant_id" not in pub_body
+
+    # /api/monitoring requires authentication
+    assert client.get("/dashboard/api/monitoring?range=1h").status_code == 401
+
+    # Seed tenant user and test /api/monitoring with unreachable Prometheus (no fabricated data)
+    from backend.auth_service.models import User
+    with db_session_factory() as db:
+        u = User(email="mon@example.com", hashed_password="x", tenant_id="tenant-mon")
+        db.add(u)
+        db.commit()
+        db.refresh(u)
+        uid = u.id
+    headers = {"Authorization": f"Bearer {_make_token(secret, uid, 'mon@example.com', 'tenant-mon')}"}
+
+    monkeypatch.setenv("PROMETHEUS_URL", "http://127.0.0.1:1")
+    import httpx as _httpx
+    class _FailingClient:
+        def __init__(self, *a, **kw): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def get(self, *a, **kw): raise _httpx.ConnectError("unreachable")
+    monkeypatch.setattr(dashboard_router.httpx, "Client", _FailingClient)
+    mon = client.get("/dashboard/api/monitoring?range=6h", headers=headers)
+    assert mon.status_code == 200
+    body = mon.json()
+    assert body["range"] == "6h"
+    assert body["prometheus_available"] is False
+    assert all(v == [] for v in body["series"].values())
+    assert body["alerts"] == []
+
+
+def test_escalation_hitl_detail_investigate_remediate_and_audit(dashboard_client, db_session_factory):
+    client, secret = dashboard_client
+    from backend.auth_service.models import User
+    from backend.observability.incidents import (
+        EscalationRecord,
+        IncidentRecord,
+        RecoveryDecisionRecord,
+    )
+    from backend.recovery_intelligence.escalation import create_escalation
+
+    with db_session_factory() as db:
+        ua = User(email="ops@example.com", hashed_password="x", tenant_id="tenant-ops")
+        ub = User(email="other@example.com", hashed_password="x", tenant_id="tenant-other")
+        db.add_all([ua, ub])
+        db.commit()
+        db.refresh(ua)
+        db.refresh(ub)
+        inc = IncidentRecord(
+            tenant_id="tenant-ops",
+            failure_type="database_saturation",
+            severity="high",
+            affected_service="db",
+            status="open",
+        )
+        db.add(inc)
+        db.commit()
+        db.refresh(inc)
+        rej = RecoveryDecisionRecord(
+            tenant_id="tenant-ops",
+            incident_id=inc.id,
+            recommender_source="llm",
+            model_name="gpt-4o-mini",
+            evidence_json="{}",
+            evidence_fingerprint="fp-e",
+            diagnosed_root_cause="insufficient_evidence",
+            recommended_action="unknown",
+            target_service="db",
+            confidence=0.0,
+            reasoning="LLM_API_KEY is not configured; escalating",
+            recommendation_fingerprint="rec-rej",
+            safety_approved=False,
+            approval_status="pending",
+        )
+        db.add(rej)
+        db.commit()
+        db.refresh(rej)
+        inc_id, rej_id, ua_id, ub_id = inc.id, rej.id, ua.id, ub.id
+
+    esc = create_escalation(
+        incident_id=inc_id,
+        session_factory=db_session_factory,
+        reason="Insufficient evidence",
+        diagnosed_root_cause="insufficient_evidence",
+        decision_id=rej_id,
+        tenant_id="tenant-ops",
+    )
+    assert esc.notification_status == "unconfigured"
+
+    h_ops = {"Authorization": f"Bearer {_make_token(secret, ua_id, 'ops@example.com', 'tenant-ops')}"}
+    h_other = {"Authorization": f"Bearer {_make_token(secret, ub_id, 'other@example.com', 'tenant-other')}"}
+
+    # Cross-tenant isolation
+    assert client.get(f"/dashboard/api/escalations/{esc.id}", headers=h_other).status_code == 403
+    assert client.post(f"/dashboard/api/escalations/{esc.id}/investigate", headers=h_other, json={"status": "investigating"}).status_code == 403
+
+    # Detail view includes incident, unconfigured notification status, and audit trail
+    det = client.get(f"/dashboard/api/escalations/{esc.id}", headers=h_ops)
+    assert det.status_code == 200
+    dbody = det.json()
+    assert dbody["escalation"]["notification_status"] == "unconfigured"
+    assert dbody["incident"]["id"] == inc_id
+    assert {a["event_type"] for a in dbody["audit_logs"]} >= {"created", "notification_dispatch"}
+
+    # Investigate updates status and appends audit record
+    inv = client.post(
+        f"/dashboard/api/escalations/{esc.id}/investigate",
+        headers=h_ops,
+        json={"status": "investigating", "note": "Checking DB locks"},
+    )
+    assert inv.status_code == 200
+    assert inv.json()["status"] == "investigating"
+
+    # Safety-rejected decision cannot be remediated
+    rem = client.post(
+        f"/dashboard/api/escalations/{esc.id}/remediate",
+        headers=h_ops,
+        json={"decision_id": rej_id, "fingerprint": "rec-rej", "authorization_token": "tok"},
+    )
+    assert rem.status_code == 403
+
+    # Cannot resolve before verified recovery
+    assert client.post(f"/dashboard/api/escalations/{esc.id}/resolve", headers=h_ops, json={"note": "done"}).status_code == 409
+
+    # After incident verification, resolve persists note and full audit trail
+    with db_session_factory() as db:
+        i = db.get(IncidentRecord, inc_id)
+        i.status = "resolved"
+        db.commit()
+    res = client.post(
+        f"/dashboard/api/escalations/{esc.id}/resolve",
+        headers=h_ops,
+        json={"note": "Verified DB healthy"},
+    )
+    assert res.status_code == 200
+    assert res.json()["human_verification_status"] == "passed"
+
+    final_det = client.get(f"/dashboard/api/escalations/{esc.id}", headers=h_ops).json()
+    events = [a["event_type"] for a in final_det["audit_logs"]]
+    assert "investigation_updated" in events
+    assert "resolved" in events
+    assert any("Verified DB healthy" in (a["details"] or "") for a in final_det["audit_logs"])

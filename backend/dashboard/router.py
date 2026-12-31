@@ -17,6 +17,7 @@ from sqlalchemy.orm import sessionmaker
 from backend.observability.incidents import (
     AnomalyFinding,
     AutonomyPolicyRecord,
+    EscalationAuditLog,
     EscalationRecord,
     IncidentRecord,
     RecoveryDecisionRecord,
@@ -28,6 +29,7 @@ from backend.recovery_intelligence.escalation import (
     acknowledge_escalation,
     assign_escalation,
     resolve_escalation,
+    update_escalation_investigation,
 )
 from backend.recovery_intelligence.evidence import _collect_prometheus_metrics
 from backend.recovery_intelligence.risk_policy import (
@@ -169,6 +171,21 @@ class EscalationAssignRequest(BaseModel):
     assignee: str = Field(min_length=1, max_length=120)
 
 
+class EscalationInvestigateRequest(BaseModel):
+    status: str = Field(default="investigating")
+    note: str = Field(default="", max_length=500)
+
+
+class EscalationResolveRequest(BaseModel):
+    note: str = Field(default="", max_length=500)
+
+
+class EscalationRemediateRequest(BaseModel):
+    decision_id: int
+    fingerprint: str
+    authorization_token: str
+
+
 class LabTriggerRequest(BaseModel):
     scenario: str = Field(default="worker_crash")
     duration_seconds: int = Field(default=20, ge=5, le=120)
@@ -180,6 +197,117 @@ def serve_dashboard():
     if not STATIC_HTML_PATH.exists():
         raise HTTPException(status_code=404, detail="Dashboard UI not found")
     return HTMLResponse(content=STATIC_HTML_PATH.read_text(encoding="utf-8"))
+
+
+@router.get("/api/public-health")
+def get_public_health():
+    """Aggregate platform status for the unauthenticated login screen (no secrets or tenant data)."""
+    ready = 0
+    total = len(SERVICE_PROBE_URLS)
+    with httpx.Client(timeout=1.5) as client:
+        for svc, url in SERVICE_PROBE_URLS.items():
+            if svc == "api-gateway":
+                ready += 1
+                continue
+            try:
+                r = client.get(url)
+                if r.status_code == 200:
+                    ready += 1
+            except Exception:
+                pass
+    if ready == total:
+        agg = "online"
+    elif ready > 0:
+        agg = "degraded"
+    else:
+        agg = "offline"
+    return {"status": agg, "ready_count": ready, "total_count": total}
+
+
+_PROM_RANGES = {
+    "15m": (900, "30s"),
+    "1h": (3600, "60s"),
+    "6h": (21600, "300s"),
+    "24h": (86400, "900s"),
+}
+
+
+@router.get("/api/monitoring")
+def get_monitoring(
+    range: str = "1h",
+    user: DashboardUser = Depends(get_dashboard_user),
+):
+    """Historical Prometheus time-series and active alerts (real data only)."""
+    window_sec, step = _PROM_RANGES.get(range, _PROM_RANGES["1h"])
+    range_key = range if range in _PROM_RANGES else "1h"
+    prom_url = os.getenv("PROMETHEUS_URL", "http://prometheus:9090").rstrip("/")
+    end_ts = int(datetime.now(timezone.utc).timestamp())
+    start_ts = end_ts - window_sec
+
+    queries = {
+        "cpu_percent": "selfheal_process_cpu_percent",
+        "memory_rss_mb": "selfheal_process_memory_rss_bytes / (1024 * 1024)",
+        "p50_latency_ms": 'histogram_quantile(0.50, sum by (le, service) (rate(http_request_duration_seconds_bucket[5m]))) * 1000',
+        "p95_latency_ms": 'histogram_quantile(0.95, sum by (le, service) (rate(http_request_duration_seconds_bucket[5m]))) * 1000',
+        "error_rate_pct": '(sum by (service) (rate(http_errors_total[5m])) / clamp_min(sum by (service) (rate(http_requests_total[5m])), 1e-9)) * 100',
+        "kafka_lag": "sum by (service) (kafka_consumer_lag)",
+        "job_failures_rate": 'sum by (job_type) (rate(background_jobs_total{status="failed"}[5m]))',
+        "job_throughput_rate": 'sum by (job_type) (rate(background_jobs_total{status="completed"}[5m]))',
+    }
+
+    series: dict[str, list[dict[str, Any]]] = {k: [] for k in queries}
+    alerts: list[dict[str, Any]] = []
+    prom_ok = False
+
+    with httpx.Client(timeout=3.0) as client:
+        for key, expr in queries.items():
+            try:
+                r = client.get(
+                    f"{prom_url}/api/v1/query_range",
+                    params={"query": expr, "start": start_ts, "end": end_ts, "step": step},
+                )
+                if r.status_code == 200:
+                    prom_ok = True
+                    results = r.json().get("data", {}).get("result", [])
+                    for item in results:
+                        metric = item.get("metric", {})
+                        label = metric.get("service") or metric.get("job_type") or metric.get("job") or "all"
+                        pts = []
+                        for ts, val in item.get("values", []):
+                            try:
+                                fv = float(val)
+                                if fv == fv:  # filter NaN
+                                    pts.append([float(ts), round(fv, 4)])
+                            except (TypeError, ValueError):
+                                continue
+                        if pts:
+                            series[key].append({"label": str(label), "points": pts})
+            except Exception:
+                pass
+
+        try:
+            ar = client.get(f"{prom_url}/api/v1/alerts")
+            if ar.status_code == 200:
+                prom_ok = True
+                for a in ar.json().get("data", {}).get("alerts", []):
+                    alerts.append({
+                        "name": a.get("labels", {}).get("alertname", "Alert"),
+                        "severity": a.get("labels", {}).get("severity", "warning"),
+                        "state": a.get("state", "firing"),
+                        "service": a.get("labels", {}).get("service") or a.get("labels", {}).get("job") or "",
+                        "summary": a.get("annotations", {}).get("summary", ""),
+                        "active_at": a.get("activeAt"),
+                    })
+        except Exception:
+            pass
+
+    return {
+        "range": range_key,
+        "step": step,
+        "prometheus_available": prom_ok,
+        "series": series,
+        "alerts": alerts,
+    }
 
 
 @router.get("/api/overview")
@@ -345,6 +473,7 @@ def list_decisions(user: DashboardUser = Depends(get_dashboard_user)):
                 {
                     "id": r.id,
                     "incident_id": r.incident_id,
+                    "recovery_history_id": r.recovery_history_id,
                     "target_service": r.target_service,
                     "recommender_source": r.recommender_source,
                     "model_name": r.model_name,
@@ -363,6 +492,7 @@ def list_decisions(user: DashboardUser = Depends(get_dashboard_user)):
                     "approved_by": r.approved_by,
                     "execution_status": r.execution_status,
                     "app_verification_status": r.app_verification_status,
+                    "app_verification": json.loads(r.app_verification_json or "null"),
                     "outcome_verified": r.outcome_verified,
                     "created_at": r.created_at,
                 }
@@ -482,29 +612,238 @@ def list_dashboard_escalations(user: DashboardUser = Depends(get_dashboard_user)
             .order_by(EscalationRecord.id.desc())
             .limit(50)
         ).all()
+        out = []
+        for e in rows:
+            audits = db.scalars(
+                select(EscalationAuditLog)
+                .where(
+                    EscalationAuditLog.escalation_id == e.id,
+                    EscalationAuditLog.tenant_id == user.tenant_id,
+                )
+                .order_by(EscalationAuditLog.id.asc())
+            ).all()
+            out.append({
+                "id": e.id,
+                "incident_id": e.incident_id,
+                "decision_id": e.decision_id,
+                "severity": e.severity,
+                "team": e.team,
+                "target_service": e.target_service,
+                "status": e.status,
+                "assigned_to": e.assigned_to,
+                "acknowledged_by": e.acknowledged_by,
+                "acknowledged_at": e.acknowledged_at,
+                "resolved_by": e.resolved_by,
+                "resolved_at": e.resolved_at,
+                "human_verification_status": e.human_verification_status,
+                "notification_status": e.notification_status,
+                "notification_reference": e.notification_reference,
+                "notification_retry_count": e.notification_retry_count,
+                "summary": json.loads(e.summary_json or "{}"),
+                "created_at": e.created_at,
+                "updated_at": e.updated_at,
+                "audit_logs": [
+                    {
+                        "id": a.id,
+                        "event_type": a.event_type,
+                        "actor": a.actor,
+                        "details": a.details,
+                        "created_at": a.created_at,
+                    }
+                    for a in audits
+                ],
+            })
+        return {"escalations": out}
+    finally:
+        db.close()
+
+
+@router.get("/api/escalations/{escalation_id}")
+def get_dashboard_escalation_detail(escalation_id: int, user: DashboardUser = Depends(get_dashboard_user)):
+    sf = _get_session_factory()
+    db = sf()
+    try:
+        e = db.get(EscalationRecord, escalation_id)
+        if e is None:
+            raise HTTPException(status_code=404, detail="Escalation not found")
+        if e.tenant_id != user.tenant_id:
+            raise HTTPException(status_code=403, detail="Cross-tenant access denied")
+        inc = db.get(IncidentRecord, e.incident_id)
+        decs = db.scalars(
+            select(RecoveryDecisionRecord)
+            .where(
+                RecoveryDecisionRecord.incident_id == e.incident_id,
+                RecoveryDecisionRecord.tenant_id == user.tenant_id,
+            )
+            .order_by(RecoveryDecisionRecord.id.desc())
+        ).all()
+        hists = db.scalars(
+            select(RecoveryHistory)
+            .where(RecoveryHistory.incident_id == e.incident_id)
+            .order_by(RecoveryHistory.id.desc())
+        ).all()
+        audits = db.scalars(
+            select(EscalationAuditLog)
+            .where(
+                EscalationAuditLog.escalation_id == e.id,
+                EscalationAuditLog.tenant_id == user.tenant_id,
+            )
+            .order_by(EscalationAuditLog.id.asc())
+        ).all()
         return {
-            "escalations": [
+            "escalation": {
+                "id": e.id,
+                "incident_id": e.incident_id,
+                "decision_id": e.decision_id,
+                "severity": e.severity,
+                "team": e.team,
+                "target_service": e.target_service,
+                "status": e.status,
+                "assigned_to": e.assigned_to,
+                "acknowledged_by": e.acknowledged_by,
+                "acknowledged_at": e.acknowledged_at,
+                "resolved_by": e.resolved_by,
+                "resolved_at": e.resolved_at,
+                "human_verification_status": e.human_verification_status,
+                "notification_status": e.notification_status,
+                "notification_reference": e.notification_reference,
+                "notification_retry_count": e.notification_retry_count,
+                "summary": json.loads(e.summary_json or "{}"),
+                "created_at": e.created_at,
+                "updated_at": e.updated_at,
+            },
+            "incident": {
+                "id": inc.id,
+                "affected_service": inc.affected_service,
+                "failure_type": inc.failure_type,
+                "severity": inc.severity,
+                "status": inc.status,
+                "description": inc.description,
+                "detected_at": inc.detected_at,
+                "resolved_at": inc.resolved_at,
+            } if inc else None,
+            "decisions": [
                 {
-                    "id": e.id,
-                    "incident_id": e.incident_id,
-                    "severity": e.severity,
-                    "team": e.team,
-                    "target_service": e.target_service,
-                    "status": e.status,
-                    "assigned_to": e.assigned_to,
-                    "acknowledged_by": e.acknowledged_by,
-                    "acknowledged_at": e.acknowledged_at,
-                    "resolved_by": e.resolved_by,
-                    "human_verification_status": e.human_verification_status,
-                    "notification_status": e.notification_status,
-                    "summary": json.loads(e.summary_json or "{}"),
-                    "created_at": e.created_at,
+                    "id": d.id,
+                    "recovery_history_id": d.recovery_history_id,
+                    "recommender_source": d.recommender_source,
+                    "model_name": d.model_name,
+                    "diagnosed_root_cause": d.diagnosed_root_cause,
+                    "recommended_action": d.recommended_action,
+                    "confidence": d.confidence,
+                    "reasoning": d.reasoning,
+                    "recommendation_fingerprint": d.recommendation_fingerprint,
+                    "safety_approved": d.safety_approved,
+                    "safety_reasons": json.loads(d.safety_reasons_json or "[]"),
+                    "approval_status": d.approval_status,
+                    "approved_by": d.approved_by,
+                    "execution_status": d.execution_status,
+                    "app_verification_status": d.app_verification_status,
+                    "outcome_verified": d.outcome_verified,
+                    "created_at": d.created_at,
                 }
-                for e in rows
-            ]
+                for d in decs
+            ],
+            "recovery_history": [
+                {
+                    "id": h.id,
+                    "action": h.recovery_action,
+                    "attempt": h.attempt_number,
+                    "target": h.target_resource,
+                    "outcome": h.outcome,
+                    "verification_status": h.verification_status,
+                    "details": h.details,
+                    "started_at": h.started_at,
+                    "completed_at": h.completed_at,
+                }
+                for h in hists
+            ],
+            "audit_logs": [
+                {
+                    "id": a.id,
+                    "event_type": a.event_type,
+                    "actor": a.actor,
+                    "details": a.details,
+                    "created_at": a.created_at,
+                }
+                for a in audits
+            ],
         }
     finally:
         db.close()
+
+
+@router.post("/api/escalations/{escalation_id}/investigate")
+def investigate_dashboard_escalation(
+    escalation_id: int,
+    body: EscalationInvestigateRequest,
+    user: DashboardUser = Depends(get_dashboard_user),
+):
+    try:
+        esc = update_escalation_investigation(
+            escalation_id, user.tenant_id, body.status, user.email, _get_session_factory(), note=body.note
+        )
+        return {"id": esc.id, "status": esc.status}
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        status_code = 404 if "not found" in str(exc).lower() else 400
+        raise HTTPException(status_code=status_code, detail=str(exc))
+
+
+@router.post("/api/escalations/{escalation_id}/remediate")
+def remediate_dashboard_escalation(
+    escalation_id: int,
+    body: EscalationRemediateRequest,
+    user: DashboardUser = Depends(get_dashboard_user),
+):
+    sf = _get_session_factory()
+    db = sf()
+    try:
+        esc = db.get(EscalationRecord, escalation_id)
+        if esc is None:
+            raise HTTPException(status_code=404, detail="Escalation not found")
+        if esc.tenant_id != user.tenant_id:
+            raise HTTPException(status_code=403, detail="Cross-tenant access denied")
+        dec = db.get(RecoveryDecisionRecord, body.decision_id)
+        if dec is None or dec.incident_id != esc.incident_id or dec.tenant_id != user.tenant_id:
+            raise HTTPException(status_code=404, detail="Decision not found for this escalation")
+        if not dec.safety_approved:
+            raise HTTPException(status_code=403, detail="Safety-rejected decision cannot be executed")
+        if dec.approval_status != "approved" or dec.approved_fingerprint != body.fingerprint:
+            raise HTTPException(status_code=403, detail="Explicit valid human authorization is required")
+        pol = db.scalar(select(AutonomyPolicyRecord).where(AutonomyPolicyRecord.tenant_id == user.tenant_id))
+        policy_cfg = PolicyConfig() if pol is None else PolicyConfig(
+            cooldown_seconds=max(SERVER_MIN_COOLDOWN_SECONDS, min(pol.cooldown_seconds, SERVER_MAX_COOLDOWN_SECONDS)),
+            max_retries=max(1, min(pol.max_retries, SERVER_MAX_RETRIES)),
+            max_replicas=max(1, min(pol.max_replicas, SERVER_MAX_REPLICAS)),
+        )
+    finally:
+        db.close()
+
+    coord = RecoveryCoordinator(session_factory=sf, policy_config=policy_cfg)
+    res = execute_approved_decision(
+        decision_id=body.decision_id,
+        session_factory=sf,
+        coordinator=coord,
+        authorization_token=body.authorization_token,
+    )
+
+    db = sf()
+    try:
+        db.add(
+            EscalationAuditLog(
+                escalation_id=escalation_id,
+                tenant_id=user.tenant_id,
+                event_type="remediation_executed",
+                actor=user.email,
+                details=f"decision=#{body.decision_id} status={res.get('status')} verify={res.get('verification_status') or (res.get('app_verification') or {}).get('status')}",
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+    return res
 
 
 @router.post("/api/escalations/{escalation_id}/acknowledge")
@@ -534,9 +873,14 @@ def assign_dashboard_escalation(
 
 
 @router.post("/api/escalations/{escalation_id}/resolve")
-def resolve_dashboard_escalation(escalation_id: int, user: DashboardUser = Depends(get_dashboard_user)):
+def resolve_dashboard_escalation(
+    escalation_id: int,
+    body: EscalationResolveRequest | None = None,
+    user: DashboardUser = Depends(get_dashboard_user),
+):
     sf = _get_session_factory()
     db = sf()
+    verified_status = None
     try:
         esc_row = db.get(EscalationRecord, escalation_id)
         if esc_row is None:
@@ -557,12 +901,20 @@ def resolve_dashboard_escalation(escalation_id: int, user: DashboardUser = Depen
                 status_code=409,
                 detail="Cannot resolve escalation before application-level recovery is verified",
             )
+        verified_status = "passed"
     finally:
         db.close()
 
     try:
-        esc = resolve_escalation(escalation_id, user.tenant_id, user.email, sf)
-        return {"id": esc.id, "status": esc.status, "resolved_by": esc.resolved_by}
+        esc = resolve_escalation(
+            escalation_id,
+            user.tenant_id,
+            user.email,
+            sf,
+            resolution_note=(body.note if body else ""),
+            verified_status=verified_status,
+        )
+        return {"id": esc.id, "status": esc.status, "resolved_by": esc.resolved_by, "human_verification_status": esc.human_verification_status}
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
     except ValueError as exc:

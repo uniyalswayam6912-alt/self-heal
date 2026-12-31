@@ -92,6 +92,14 @@ class RuleAnomalyDetector:
         if unready > 0.0:
             reasons.append(("pod_unready", unready))
 
+        # Independent deterministic worker-heartbeat crash signal (not an ML feature).
+        hb = (app_signals or {}).get("worker_heartbeats") or {}
+        if isinstance(hb, dict):
+            hb_status = str(hb.get("status") or "").lower()
+            stale_workers = hb.get("stale_workers") or []
+            if hb_status == "unhealthy" or (hb_status == "degraded" and stale_workers):
+                reasons.append(("worker_heartbeat_degraded", 1.0 if hb_status == "unhealthy" else 0.75))
+
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 4)
         if reasons:
             top_type, top_score = max(reasons, key=lambda x: x[1])
