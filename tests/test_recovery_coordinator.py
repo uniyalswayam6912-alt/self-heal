@@ -134,6 +134,127 @@ def test_policy_enforces_cooldown_and_retry_limit():
     assert "Retry limit" in d_max.reason
 
 
+def test_recent_claimed_lab_incident_remains_actionable_when_fault_expires_during_diagnosis():
+    import json
+
+    db = SessionLocal()
+    try:
+        incident = IncidentRecord(
+            tenant_id="tenant-lab-race",
+            failure_type="worker_or_process_crash",
+            severity="high",
+            affected_service="background-job-worker",
+            status="open",
+            description=json.dumps({"simulated": True, "duration_seconds": 20}),
+            detected_at=datetime.now(timezone.utc),
+            processing_claim_owner="recovery-lab-test",
+            processing_claimed_at=datetime.now(timezone.utc),
+        )
+        db.add(incident)
+        db.commit()
+        db.refresh(incident)
+        incident_id = incident.id
+    finally:
+        db.close()
+
+    class _ExpiryDuringDiagnosis(LLMRecommender):
+        def recommend(self, evidence, allow_rule_fallback=True):
+            db = SessionLocal()
+            try:
+                row = db.get(IncidentRecord, incident_id)
+                row.status = "resolved"
+                row.resolved_at = datetime.now(timezone.utc)
+                db.commit()
+            finally:
+                db.close()
+            return RecoveryRecommendation(
+                diagnosed_root_cause="worker_or_process_crash",
+                recommended_action="restart_pod",
+                target_service="background-job-worker",
+                requested_replicas=None,
+                confidence=0.9,
+                reasoning="The simulated worker crash was detected before its fault window expired.",
+                supporting_evidence=["one worker heartbeat is healthy", "one worker heartbeat is stale"],
+                recommender_source="llm",
+                model_name="test-model",
+                evidence_fingerprint=evidence.evidence_fingerprint(),
+            )
+
+    decision = recommend_for_incident(
+        incident_id=incident_id,
+        session_factory=SessionLocal,
+        recommender=_ExpiryDuringDiagnosis(),
+        policy_config=PolicyConfig(cooldown_seconds=60, max_retries=2),
+        metrics_override={"job_failure_rate": 0.2},
+        k8s_state_override={"replicas": 2, "ready_replicas": 2},
+        app_signals_override={
+            "worker_heartbeats": {
+                "status": "degraded",
+                "healthy_workers": ["worker-healthy"],
+                "stale_workers": ["worker-stale"],
+            },
+            "worker_heartbeats_healthy": False,
+        },
+        logs=["worker heartbeat became stale during the active simulation"],
+    )
+
+    assert decision.safety_approved is True
+    assert not any("Incident is no longer active" in reason for reason in json.loads(decision.safety_reasons_json or "[]"))
+    db = SessionLocal()
+    try:
+        incident = db.get(IncidentRecord, incident_id)
+        assert incident.status == "open"
+        assert incident.resolved_at is None
+    finally:
+        db.close()
+
+
+def test_recent_claimed_lab_incident_with_verified_recovery_stays_resolved():
+    from backend.observability.incidents import RecoveryDecisionRecord
+    from backend.recovery_intelligence.service import _incident_active_for_recovery
+
+    db = SessionLocal()
+    try:
+        incident = IncidentRecord(
+            tenant_id="tenant-lab-race",
+            failure_type="worker_or_process_crash",
+            severity="high",
+            affected_service="background-job-worker",
+            status="resolved",
+            description='{"simulated":true,"duration_seconds":20}',
+            detected_at=datetime.now(timezone.utc),
+            resolved_at=datetime.now(timezone.utc),
+            processing_claim_owner="recovery-lab-test",
+            processing_claimed_at=datetime.now(timezone.utc),
+        )
+        db.add(incident)
+        db.commit()
+        db.refresh(incident)
+        db.add(
+            RecoveryDecisionRecord(
+                tenant_id="tenant-lab-race",
+                incident_id=incident.id,
+                recommender_source="rule_fallback",
+                evidence_json="{}",
+                evidence_fingerprint="verified-lab-evidence",
+                diagnosed_root_cause="worker_or_process_crash",
+                recommended_action="restart_pod",
+                target_service="background-job-worker",
+                confidence=0.9,
+                reasoning="Recovery was application verified.",
+                recommendation_fingerprint="verified-lab-recommendation",
+                safety_approved=True,
+                outcome_verified=True,
+            )
+        )
+        db.commit()
+        assert _incident_active_for_recovery(db, incident) is False
+        db.refresh(incident)
+        assert incident.status == "resolved"
+        assert incident.resolved_at is not None
+    finally:
+        db.close()
+
 def test_recovery_coordinator_executes_and_verifies_success():
     cfg = PolicyConfig(cooldown_seconds=60, max_retries=2, timeout_seconds=10)
     inc_id, approved, raw_token = _prepare_authorized_incident("auth-service", "service_down", cfg)

@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from backend.auth_service.database import SessionLocal
-from backend.observability.incidents import IncidentRecord, SystemStoryEvent
+from backend.observability.incidents import IncidentRecord, RecoveryDecisionRecord, SystemStoryEvent
 from backend.recovery_coordinator.coordinator import RecoveryCoordinator
 from backend.recovery_coordinator.policies import PolicyConfig
 from backend.recovery_intelligence.escalation import (
@@ -16,7 +16,7 @@ from backend.recovery_intelligence.escalation import (
     resolve_escalation,
 )
 from backend.recovery_intelligence.evidence import OperationalEvidence
-from backend.recovery_intelligence.recommender import LLMRecommender
+from backend.recovery_intelligence.recommender import LLMRecommender, RecoveryRecommendation
 from backend.recovery_intelligence.risk_policy import evaluate_risk_policy
 from backend.recovery_intelligence.safeguards import (
     acquire_target_lock,
@@ -27,6 +27,7 @@ from backend.recovery_intelligence.safeguards import (
     record_circuit_breaker_outcome,
     release_target_lock,
 )
+from backend.recovery_intelligence import service as recovery_service
 from backend.recovery_intelligence.service import run_autonomous_recovery
 
 
@@ -147,6 +148,136 @@ def test_autonomous_pipeline_escalates_db_and_external_api_without_restarting():
     mock_k8s.restart_deployment.assert_not_called()
     mock_k8s.restart_pod.assert_not_called()
     assert len(notified) == 2
+
+
+def test_autonomous_recovery_rediagnoses_stale_evidence_and_returns_safe_no_action(monkeypatch):
+    monkeypatch.setenv("RECOVERY_KILL_SWITCH", "false")
+    monkeypatch.setenv("RECOVERY_POLL_SECONDS", "1")
+    incident_id = _new_incident(
+        service="background-job-worker",
+        tenant_id=f"expiry-refresh-{datetime.now(timezone.utc).timestamp()}",
+        failure_type="worker_or_process_crash",
+    )
+    evidence_rows = [
+        OperationalEvidence(
+            incident_id=incident_id,
+            affected_service="background-job-worker",
+            severity="high",
+            incident_status="open",
+            failure_signal="worker_or_process_crash",
+            description="worker heartbeat degraded",
+            metrics={"job_failure_rate": 0.2},
+            k8s_state={"replicas": 2, "ready_replicas": 1, "available_replicas": 1},
+            app_signals={
+                "postgres_healthy": True,
+                "redis_healthy": True,
+                "kafka_healthy": True,
+                "db_connections_pct": 20,
+                "worker_heartbeats": {
+                    "status": "degraded",
+                    "healthy_workers": ["worker-healthy"],
+                    "stale_workers": ["worker-stale"],
+                },
+                "worker_heartbeats_healthy": False,
+            },
+            collected_at=datetime.now(timezone.utc).isoformat(),
+        ),
+        OperationalEvidence(
+            incident_id=incident_id,
+            affected_service="background-job-worker",
+            severity="high",
+            incident_status="open",
+            failure_signal="worker_or_process_crash",
+            description="all workers healthy after fault expiry",
+            metrics={"job_failure_rate": 0.0, "http_error_rate": 0.0, "kafka_consumer_lag": 0},
+            k8s_state={"replicas": 2, "ready_replicas": 2, "available_replicas": 2},
+            app_signals={
+                "postgres_healthy": True,
+                "redis_healthy": True,
+                "kafka_healthy": True,
+                "db_connections_pct": 20,
+                "worker_heartbeats": {
+                    "status": "healthy",
+                    "healthy_workers": ["worker-a", "worker-b"],
+                    "stale_workers": [],
+                },
+                "worker_heartbeats_healthy": True,
+            },
+            collected_at=datetime.now(timezone.utc).isoformat(),
+        ),
+    ]
+
+    def collect_evidence(**kwargs):
+        return evidence_rows.pop(0)
+
+    monkeypatch.setattr(recovery_service, "collect_incident_evidence", collect_evidence)
+
+    class _ChangingEvidenceRecommender:
+        calls = 0
+
+        def recommend(self, evidence, allow_rule_fallback=True):
+            self.calls += 1
+            active = self.calls == 1
+            return RecoveryRecommendation(
+                diagnosed_root_cause="worker_or_process_crash" if active else "no_active_degradation",
+                recommended_action="restart_pod" if active else "no_action",
+                target_service="background-job-worker",
+                requested_replicas=None,
+                confidence=0.9,
+                reasoning="Diagnosis uses the current evidence snapshot.",
+                supporting_evidence=["current worker heartbeat and replica evidence"],
+                recommender_source="llm",
+                model_name="test-model",
+                evidence_fingerprint=evidence.evidence_fingerprint(),
+            )
+
+    recommender = _ChangingEvidenceRecommender()
+    execution_calls = []
+
+    def reject_first_stale_decision(**kwargs):
+        decision_id = kwargs["decision_id"]
+        execution_calls.append(decision_id)
+        db = SessionLocal()
+        try:
+            decision = db.get(RecoveryDecisionRecord, decision_id)
+            decision.safety_approved = False
+            decision.safety_reasons_json = json.dumps([
+                "Recommendation is stale: system evidence changed since recommendation was created."
+            ])
+            decision.execution_status = "rejected_revalidation"
+            db.commit()
+        finally:
+            db.close()
+        return {
+            "decision_id": decision_id,
+            "status": "rejected",
+            "reasons": ["Recommendation is stale: system evidence changed since recommendation was created."],
+        }
+
+    monkeypatch.setattr(recovery_service, "execute_approved_decision", reject_first_stale_decision)
+    result = run_autonomous_recovery(
+        incident_id=incident_id,
+        session_factory=SessionLocal,
+        coordinator=RecoveryCoordinator(session_factory=SessionLocal, k8s_client=MagicMock()),
+        recommender=recommender,
+        enabled_pairs={("worker_or_process_crash", "restart_pod", "background-job-worker")},
+        autonomy_enabled=True,
+    )
+
+    assert result["status"] == "no_active_degradation"
+    assert recommender.calls == 2
+    assert len(execution_calls) == 1
+    db = SessionLocal()
+    try:
+        incident = db.get(IncidentRecord, incident_id)
+        assert incident.status == "open"
+        assert incident.resolved_at is None
+        decisions = db.query(RecoveryDecisionRecord).filter_by(incident_id=incident_id).order_by(RecoveryDecisionRecord.id).all()
+        assert [item.recommended_action for item in decisions] == ["restart_pod", "no_action"]
+        assert decisions[0].execution_status == "rejected_revalidation"
+        assert decisions[1].execution_status == "no_action"
+    finally:
+        db.close()
 
 
 def test_repeated_autonomous_escalation_emits_one_story_event(monkeypatch):

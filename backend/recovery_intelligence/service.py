@@ -132,6 +132,87 @@ def _get_incident_failed_attempts(db, incident_id: int) -> list[dict[str, Any]]:
     ]
 
 
+def _incident_active_for_recovery(db, incident: IncidentRecord) -> bool:
+    """Treat a fresh claimed Lab incident as actionable after simulation expiry.
+
+    Fault expiry can briefly leave a simulated incident marked resolved while the
+    Coordinator is still diagnosing it. That state is not recovery verification.
+    Only repair it while a live Coordinator claim exists and no verified recovery
+    has been recorded; stale, unclaimed, and verified incidents remain closed.
+    """
+    if incident.status in {"open", "recovering"}:
+        return True
+    if incident.status != "resolved" or not incident.processing_claim_owner:
+        return False
+
+    now = datetime.now(timezone.utc)
+    claimed_at = incident.processing_claimed_at
+    detected_at = incident.detected_at
+    if claimed_at is None or detected_at is None:
+        return False
+    if claimed_at.tzinfo is None:
+        claimed_at = claimed_at.replace(tzinfo=timezone.utc)
+    if detected_at.tzinfo is None:
+        detected_at = detected_at.replace(tzinfo=timezone.utc)
+    lease_seconds = max(1, int(os.getenv("RECOVERY_CLAIM_LEASE_SECONDS", "120")))
+    max_age = max(0, int(os.getenv("EVIDENCE_MAX_AGE_SECONDS", "120")))
+    if not timedelta(0) <= now - claimed_at <= timedelta(seconds=lease_seconds):
+        return False
+    if not timedelta(0) <= now - detected_at <= timedelta(seconds=max_age):
+        return False
+    try:
+        metadata = json.loads(incident.description or "{}")
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(metadata, dict) or metadata.get("simulated") is not True:
+        return False
+
+    verified = db.scalar(
+        select(RecoveryDecisionRecord.id).where(
+            RecoveryDecisionRecord.incident_id == incident.id,
+            RecoveryDecisionRecord.outcome_verified.is_(True),
+        )
+    )
+    if verified is not None:
+        return False
+
+    incident.status = "open"
+    incident.resolved_at = None
+    db.commit()
+    return True
+
+
+def _fresh_worker_evidence_has_no_degradation(decision: RecoveryDecisionRecord) -> bool:
+    """Require current independent worker signals before treating no_action as terminal triage."""
+    if (
+        decision.diagnosed_root_cause != "no_active_degradation"
+        or decision.recommended_action != "no_action"
+        or decision.target_service != "background-job-worker"
+    ):
+        return False
+    try:
+        evidence = json.loads(decision.evidence_json or "{}")
+        metrics = evidence.get("metrics") or {}
+        k8s = evidence.get("k8s_state") or {}
+        app = evidence.get("app_signals") or {}
+        heartbeat = app.get("worker_heartbeats") or {}
+        replicas = int(k8s.get("replicas") or 0)
+        ready = int(k8s.get("ready_replicas") or 0)
+        return (
+            replicas > 0
+            and ready >= replicas
+            and heartbeat.get("status") == "healthy"
+            and bool(heartbeat.get("healthy_workers"))
+            and not heartbeat.get("stale_workers")
+            and app.get("worker_heartbeats_healthy") is True
+            and float(metrics.get("job_failure_rate", 0) or 0) < 0.01
+            and float(metrics.get("http_error_rate", 0) or 0) < 0.01
+            and float(metrics.get("kafka_consumer_lag", 0) or 0) < 10
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
 def recommend_for_incident(
     incident_id: int,
     session_factory,
@@ -223,7 +304,7 @@ def recommend_for_incident(
     db = session_factory()
     try:
         incident = db.get(IncidentRecord, incident_id)
-        active = incident is not None and incident.status in {"open", "recovering"}
+        active = incident is not None and _incident_active_for_recovery(db, incident)
         tenant_id = incident.tenant_id if incident is not None else None
         attempt_count, last_attempt_at = _get_recent_attempt_state(
             db, evidence.affected_service, incident_id
@@ -713,6 +794,7 @@ def run_autonomous_recovery(
     autonomy_enabled: bool | None = None,
     allow_rule_fallback: bool = True,
     notify_fn=None,
+    _stale_retry_count: int = 0,
 ) -> dict[str, Any]:
     """Single Phase 5 autonomous pipeline:
     evidence -> AI recommendation -> deterministic safety -> versioned risk policy
@@ -736,6 +818,26 @@ def run_autonomous_recovery(
         app_signals_override=app_signals_override,
         allow_rule_fallback=allow_rule_fallback,
     )
+
+    # Evidence can legitimately change while a diagnosis is in flight, especially
+    # when a short worker fault expires. A fresh, independently healthy observation
+    # is a non-executing no-action result; keep the incident unresolved and avoid
+    # escalating a cleared signal.
+    if _fresh_worker_evidence_has_no_degradation(decision):
+        db = session_factory()
+        try:
+            current_decision = db.get(RecoveryDecisionRecord, decision.id)
+            if current_decision is not None:
+                current_decision.execution_status = "no_action"
+                db.commit()
+        finally:
+            db.close()
+        return {
+            "incident_id": incident_id,
+            "decision_id": decision.id,
+            "status": "no_active_degradation",
+            "reason": "Fresh worker heartbeats, replica readiness, and application metrics show no current degradation.",
+        }
 
     ev_dict = json.loads(decision.evidence_json or "{}")
     app_sig = ev_dict.get("app_signals") or {}
@@ -931,6 +1033,33 @@ def run_autonomous_recovery(
         post_app_signals_override=post_app_signals_override,
         notify_fn=notify_fn,
     )
+    stale_reasons = exec_res.get("reasons") or []
+    if (
+        exec_res.get("status") == "rejected"
+        and _stale_retry_count < 1
+        and any("Recommendation is stale" in str(reason) for reason in stale_reasons)
+    ):
+        # Never execute the stale recommendation. Collect evidence and diagnose once
+        # more through the complete policy, authorization, and execution path.
+        return run_autonomous_recovery(
+            incident_id=incident_id,
+            session_factory=session_factory,
+            coordinator=coordinator,
+            recommender=recommender,
+            prometheus_url=prometheus_url,
+            logs=logs,
+            metrics_override=metrics_override,
+            k8s_state_override=k8s_state_override,
+            app_signals_override=app_signals_override,
+            post_metrics_override=post_metrics_override,
+            post_k8s_state_override=post_k8s_state_override,
+            post_app_signals_override=post_app_signals_override,
+            enabled_pairs=enabled_pairs,
+            autonomy_enabled=autonomy_enabled,
+            allow_rule_fallback=allow_rule_fallback,
+            notify_fn=notify_fn,
+            _stale_retry_count=_stale_retry_count + 1,
+        )
     if exec_res.get("status") not in {"denied", "rejected", "skipped"}:
         exec_res["status"] = "autonomous_executed"
     exec_res["risk_level"] = risk.risk_level
