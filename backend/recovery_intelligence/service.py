@@ -853,16 +853,36 @@ def run_autonomous_recovery(
             tenant_id=tenant_id,
             notify_fn=notify_fn,
         )
-        emit_story_event(
-            session_factory,
-            tenant_id=tenant_id,
-            incident_id=incident_id,
-            node=decision.target_service,
-            event_type="escalated",
-            status="escalated",
-            source=decision.recommender_source,
-            detail=f"Escalation #{esc.id} created: {esc_reason}",
-        )
+        # Deduplicate repeated escalated story events emitted by coordinator polling for the same escalation.
+        already_emitted = False
+        db_dup = session_factory()
+        try:
+            from backend.observability.incidents import SystemStoryEvent
+            already_emitted = (
+                db_dup.scalar(
+                    select(SystemStoryEvent.id).where(
+                        SystemStoryEvent.incident_id == incident_id,
+                        SystemStoryEvent.event_type == "escalated",
+                        SystemStoryEvent.detail.like(f"Escalation #{esc.id} %"),
+                    )
+                )
+                is not None
+            )
+        except Exception:
+            already_emitted = False
+        finally:
+            db_dup.close()
+        if not already_emitted:
+            emit_story_event(
+                session_factory,
+                tenant_id=tenant_id,
+                incident_id=incident_id,
+                node=decision.target_service,
+                event_type="escalated",
+                status="escalated",
+                source=decision.recommender_source,
+                detail=f"Escalation #{esc.id} created: {esc_reason}",
+            )
         return {
             "incident_id": incident_id,
             "decision_id": decision.id,

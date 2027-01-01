@@ -1551,3 +1551,154 @@ def test_story_stage_rail_map_contrast_and_unified_node_status(dashboard_client,
     st = client.get(f"/dashboard/api/story?incident_id={inc_id}", headers=h)
     assert st.status_code == 200
     assert st.json()["stage"] == "blocked"
+
+
+def test_story_exposes_real_scheduler_heartbeat(dashboard_client, db_session_factory, monkeypatch):
+    from backend.auth_service.models import User
+    from backend.observability import health
+
+    client, secret = dashboard_client
+    with db_session_factory() as db:
+        u = User(email="sched@example.com", hashed_password="x", tenant_id="tenant-sc")
+        db.add(u)
+        db.commit()
+        db.refresh(u)
+        uid = u.id
+    h = {"Authorization": f"Bearer {_make_token(secret, uid, 'sched@example.com', 'tenant-sc')}"}
+
+    monkeypatch.setattr(health, "check_worker_heartbeat", lambda name: "healthy" if name == "background-job-scheduler" else "unhealthy")
+    r_ok = client.get("/dashboard/api/story", headers=h)
+    assert r_ok.status_code == 200
+    sched = r_ok.json()["services"]["background-job-scheduler"]
+    assert sched["status"] == "healthy"
+    assert sched["heartbeat"] == "healthy"
+
+    monkeypatch.setattr(health, "check_worker_heartbeat", lambda name: "stale")
+    r_bad = client.get("/dashboard/api/story", headers=h)
+    assert r_bad.status_code == 200
+    assert r_bad.json()["services"]["background-job-scheduler"]["status"] == "unhealthy"
+
+    monkeypatch.setattr(health, "check_worker_heartbeat", lambda name: "not_configured")
+    r_unk = client.get("/dashboard/api/story", headers=h)
+    assert r_unk.status_code == 200
+    assert r_unk.json()["services"]["background-job-scheduler"]["status"] == "unknown"
+
+
+def test_story_reads_never_trigger_recovery_and_postgres_healthy_without_stale_bleed(dashboard_client, db_session_factory, monkeypatch):
+    from datetime import datetime, timezone
+    from sqlalchemy import select
+    from backend.auth_service.models import User
+    from backend.failure_simulator import simulator as sim_mod
+    from backend.observability.incidents import IncidentRecord, RecoveryDecisionRecord, RecoveryHistory, SystemStoryEvent
+    from backend.observability.story_events import emit_story_event, list_story_events
+    from backend.recovery_intelligence import service as ri_service
+
+    client, secret = dashboard_client
+    with db_session_factory() as db:
+        u = User(email="norec@example.com", hashed_password="x", tenant_id="tenant-nr")
+        db.add(u)
+        db.commit()
+        db.refresh(u)
+        uid = u.id
+        old_pg = IncidentRecord(
+            tenant_id="tenant-nr",
+            failure_type="database_saturation",
+            severity="high",
+            affected_service="postgres",
+            status="resolved",
+            detected_at=datetime.now(timezone.utc),
+            resolved_at=datetime.now(timezone.utc),
+        )
+        db.add(old_pg)
+        db.commit()
+        db.refresh(old_pg)
+        old_pg_id = old_pg.id
+
+    h = {"Authorization": f"Bearer {_make_token(secret, uid, 'norec@example.com', 'tenant-nr')}"}
+
+    # Emit 3 events so after_seq=0 returns latest window ascending, after_seq>0 resumes strictly forward
+    s1 = emit_story_event(db_session_factory, tenant_id="tenant-nr", incident_id=old_pg_id, node="postgres", event_type="detected", status="anomaly", detail="old pg")
+    s2 = emit_story_event(db_session_factory, tenant_id="tenant-nr", incident_id=old_pg_id, node="postgres", event_type="escalated", status="escalated", detail="Escalation #1 created: test")
+    s3 = emit_story_event(db_session_factory, tenant_id="tenant-nr", incident_id=old_pg_id, node="auth-service", event_type="evidence", status="collected", detail="latest")
+    latest_two = list_story_events(db_session_factory, tenant_id="tenant-nr", after_seq=0, limit=2)
+    assert [e["seq"] for e in latest_two] == [s2, s3]
+    resumed = list_story_events(db_session_factory, tenant_id="tenant-nr", after_seq=s1, limit=10)
+    assert [e["seq"] for e in resumed] == [s2, s3]
+
+    # Ensure dashboard GET reads NEVER invoke run_autonomous_recovery / recommend_for_incident
+    with monkeypatch.context() as mp:
+        mp.setattr(ri_service, "run_autonomous_recovery", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("GET must not trigger recovery")))
+        mp.setattr(ri_service, "recommend_for_incident", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("GET must not trigger diagnosis")))
+        mp.setattr(sim_mod, "list_active_simulations", lambda: {})
+
+        for path in ("/dashboard/api/story", "/dashboard/api/story/events", "/dashboard/api/topology", "/dashboard/api/overview"):
+            assert client.get(path, headers=h).status_code == 200
+
+        # With no active simulation, postgres dependency is honestly healthy
+        story = client.get("/dashboard/api/story", headers=h).json()
+        assert story["dependencies"]["postgres"] == "healthy"
+        assert story["active_simulations"] == {}
+
+    # UI scopes nodeEvents to selected incident id and marks ended resolved faults as healthy (not degraded)
+    html = client.get("/dashboard").text
+    assert "Number(e.incident_id) === Number(d.incident.id)" in html
+    assert "isSelectedTarget && inc.status === \"resolved\"" in html
+
+    # No recovery history created by reads
+    with db_session_factory() as db:
+        assert db.scalars(select(RecoveryHistory)).all() == []
+        assert db.scalars(select(RecoveryDecisionRecord)).all() == []
+
+    # Duplicate escalated event guard on run_autonomous_recovery
+    from unittest.mock import patch
+    from backend.observability.incidents import EscalationRecord
+    with db_session_factory() as db:
+        inc2 = IncidentRecord(
+            tenant_id="tenant-nr",
+            failure_type="database_saturation",
+            severity="high",
+            affected_service="postgres",
+            status="open",
+            detected_at=datetime.now(timezone.utc),
+        )
+        db.add(inc2)
+        db.commit()
+        db.refresh(inc2)
+        inc2_id = inc2.id
+        dec2 = RecoveryDecisionRecord(
+            tenant_id="tenant-nr",
+            incident_id=inc2_id,
+            recommender_source="llm",
+            evidence_json="{}",
+            evidence_fingerprint="fp-d2",
+            diagnosed_root_cause="database_saturation",
+            recommended_action="unknown",
+            target_service="postgres",
+            confidence=0.0,
+            reasoning="escalate",
+            recommendation_fingerprint="rec-d2",
+            safety_approved=False,
+            safety_reasons_json='["unknown not executable"]',
+            approval_status="pending",
+        )
+        db.add(dec2)
+        db.commit()
+        db.refresh(dec2)
+        dec2_obj = dec2
+
+    class _FakeCoord:
+        policy_config = type("C", (), {"cooldown_seconds": 60, "max_retries": 2})()
+        k8s_client = None
+
+    with patch("backend.recovery_intelligence.service.recommend_for_incident", return_value=dec2_obj):
+        ri_service.run_autonomous_recovery(incident_id=inc2_id, session_factory=db_session_factory, coordinator=_FakeCoord())
+        ri_service.run_autonomous_recovery(incident_id=inc2_id, session_factory=db_session_factory, coordinator=_FakeCoord())
+
+    with db_session_factory() as db:
+        esc_events = db.scalars(
+            select(SystemStoryEvent).where(
+                SystemStoryEvent.incident_id == inc2_id,
+                SystemStoryEvent.event_type == "escalated",
+            )
+        ).all()
+        assert len(esc_events) == 1

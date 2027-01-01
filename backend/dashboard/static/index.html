@@ -1156,8 +1156,12 @@
         }
       }
 
-      // Derive from incident's stored event history (no green before verification_pass or fault removal)
-      const nodeEvents = (visibleEvents || []).filter(e => e && e.node === id);
+      // Derive from selected incident's stored event history only (never bleed stale events across incidents)
+      const nodeEvents = (visibleEvents || []).filter(e => {
+        if (!e || e.node !== id) return false;
+        if (d.incident && d.incident.id != null) return e.incident_id != null && Number(e.incident_id) === Number(d.incident.id);
+        return false;
+      });
       let verifiedPass = false;
       let sawImpact = false;
       let sawDegraded = false;
@@ -1185,7 +1189,15 @@
 
       // If fault is gone AND fresh live health passes without self-healed verification, show healthy with honest note
       let note = "";
-      const faultRemovedNotHealed = (!simActiveForNode && rawHealth === "healthy" && (sawImpact || sawDegraded) && !verifiedPass);
+      const inc = d.incident;
+      const isSelectedTarget = Boolean(inc && inc.affected_service === id);
+      const faultEndedWithoutHeal = (
+        !simActiveForNode
+        && rawHealth === "healthy"
+        && !verifiedPass
+        && (sawImpact || sawDegraded || (isSelectedTarget && inc.status === "resolved" && d.stage !== "verified_resolved"))
+      );
+      const faultRemovedNotHealed = faultEndedWithoutHeal;
       if (faultRemovedNotHealed) {
         st = "healthy";
         note = "fault removed, not self-healed";
@@ -1199,9 +1211,8 @@
         st = bump(st, "healthy");
       }
 
-      // If active incident target is still unhealthy/unresolved while fault is active, never show green
-      const inc = d.incident;
-      if (inc && inc.affected_service === id && d.stage !== "verified_resolved" && d.stage !== "healthy_baseline" && !faultRemovedNotHealed) {
+      // If active incident target is still actively open/recovering/failing (NOT ended), never show green
+      if (isSelectedTarget && d.stage !== "verified_resolved" && d.stage !== "healthy_baseline" && !faultRemovedNotHealed) {
         if (st === "healthy") st = "degraded";
       }
       return { status: st, note, faultRemovedNotHealed };

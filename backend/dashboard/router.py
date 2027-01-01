@@ -1593,12 +1593,13 @@ def get_live_system_story(
 ):
     """Real-time snapshot for the Live System Story view (no fabricated states or metrics)."""
     from backend.failure_simulator.simulator import is_simulation_allowed, list_active_simulations
-    from backend.observability.health import check_worker_heartbeats
+    from backend.observability.health import check_worker_heartbeat, check_worker_heartbeats
 
     raw_sims = list_active_simulations()
     active_sims: dict[str, dict[str, Any]] = raw_sims if isinstance(raw_sims, dict) else {}
     sim_targets = {str(k): v for k, v in active_sims.items() if isinstance(v, dict)}
     worker_hb = check_worker_heartbeats("background-job-worker")
+    scheduler_hb = check_worker_heartbeat("background-job-scheduler")
     services: dict[str, dict[str, Any]] = {}
     prom_url = os.getenv("PROMETHEUS_URL", "http://prometheus:9090").rstrip("/")
     with httpx.Client(timeout=1.5) as client:
@@ -1628,6 +1629,12 @@ def get_live_system_story(
         "healthy_workers": worker_hb.get("healthy_workers") or [],
         "stale_workers": worker_hb.get("stale_workers") or [],
         "metrics": _collect_prometheus_metrics("background-job-worker", prom_url),
+    }
+    sched_status = "healthy" if scheduler_hb == "healthy" else ("unknown" if scheduler_hb == "not_configured" else "unhealthy")
+    services["background-job-scheduler"] = {
+        "status": sched_status,
+        "heartbeat": scheduler_hb,
+        "metrics": {},
     }
 
     # Real traffic measurement (used so edge flow animates ONLY when measured traffic exists)

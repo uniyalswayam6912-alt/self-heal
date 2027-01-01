@@ -87,7 +87,11 @@ def list_story_events(
         )
         if incident_id is not None:
             stmt = stmt.where(SystemStoryEvent.incident_id == int(incident_id))
-        rows = db.scalars(stmt.order_by(SystemStoryEvent.id.asc()).limit(max(1, min(int(limit), 500)))).all()
+        bounded = max(1, min(int(limit), 500))
+        if int(after_seq) <= 0:
+            rows = list(reversed(db.scalars(stmt.order_by(SystemStoryEvent.id.desc()).limit(bounded)).all()))
+        else:
+            rows = db.scalars(stmt.order_by(SystemStoryEvent.id.asc()).limit(bounded)).all()
         return [
             {
                 "seq": r.id,
