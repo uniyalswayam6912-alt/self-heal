@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 import jwt
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from backend.api_gateway.main import app
@@ -68,6 +69,32 @@ def dashboard_client(db_session_factory, monkeypatch):
         "request_latency_p95_seconds": 0.04,
         "kafka_consumer_lag": 0,
     })
+
+    # Keep route tests in process while production Recovery Lab requests use the
+    # Recovery Coordinator HTTP service.
+    from backend.recovery_intelligence.service import execute_approved_decision, run_autonomous_recovery
+
+    monkeypatch.setattr(
+        dashboard_router,
+        "_run_lab_recovery",
+        lambda incident_id, tenant_id, metrics_override=None, app_signals_override=None: run_autonomous_recovery(
+            incident_id=incident_id,
+            session_factory=db_session_factory,
+            coordinator=dashboard_router.RecoveryCoordinator(session_factory=db_session_factory),
+            metrics_override=metrics_override,
+            app_signals_override=app_signals_override,
+        ),
+    )
+    monkeypatch.setattr(
+        dashboard_router,
+        "_execute_coordinator_decision",
+        lambda decision_id, tenant_id, authorization_token: execute_approved_decision(
+            decision_id=decision_id,
+            session_factory=db_session_factory,
+            coordinator=dashboard_router.RecoveryCoordinator(session_factory=db_session_factory),
+            authorization_token=authorization_token,
+        ),
+    )
 
     class _FakeHttpResponse:
         status_code = 200
@@ -362,11 +389,11 @@ def test_dashboard_decision_approve_reject_and_escalation_actions(dashboard_clie
     assert rej_res.status_code == 200
     assert rej_res.json()["approval_status"] == "rejected"
 
-    # Execute d1 (mock execute_approved_decision so we don't need live k8s cluster here)
+    # Execute d1 through a mocked Recovery Coordinator service response.
     monkeypatch.setattr(
         dashboard_router,
-        "execute_approved_decision",
-        lambda decision_id, session_factory, coordinator, authorization_token=None: {
+        "_execute_coordinator_decision",
+        lambda decision_id, tenant_id, authorization_token=None: {
             "status": "executed",
             "decision_id": decision_id,
             "outcome_verified": True,
@@ -498,6 +525,66 @@ def test_dashboard_history_and_recovery_lab(dashboard_client, db_session_factory
     res_restore = client.post("/dashboard/api/lab/restore", headers=headers)
     assert res_restore.status_code == 200
     assert res_restore.json()["status"] == "restored"
+
+
+def test_lab_recovery_request_is_sent_to_coordinator_service(monkeypatch):
+    calls = []
+
+    class _Response:
+        def raise_for_status(self):
+            pass
+
+        @staticmethod
+        def json():
+            return {"status": "escalated"}
+
+    monkeypatch.setenv("RECOVERY_COORDINATOR_URL", "http://coordinator:8000/")
+    monkeypatch.setenv("SERVICE_API_KEY", "internal-test-key")
+    monkeypatch.setattr(dashboard_router.httpx, "post", lambda *a, **kw: (calls.append((a, kw)) or _Response()))
+
+    result = dashboard_router._run_lab_recovery(
+        42,
+        "tenant-a",
+        metrics_override={"http_error_rate": 0.5},
+        app_signals_override={"postgres_healthy": False},
+    )
+
+    assert result == {"status": "escalated"}
+    assert calls[0][0][0] == "http://coordinator:8000/internal/lab/recover"
+    assert calls[0][1]["headers"] == {"X-Service-Token": "internal-test-key"}
+    assert calls[0][1]["timeout"] > 65
+    assert calls[0][1]["json"] == {
+        "incident_id": 42,
+        "tenant_id": "tenant-a",
+        "metrics_override": {"http_error_rate": 0.5},
+        "app_signals_override": {"postgres_healthy": False},
+    }
+
+
+def test_coordinator_request_rejects_invalid_service_key_encoding(monkeypatch):
+    monkeypatch.setenv("SERVICE_API_KEY", "bad\ufffdkey")
+    monkeypatch.setenv("JWT_SECRET_KEY", "valid-looking-fallback-that-must-not-be-used")
+    called = []
+    monkeypatch.setattr(dashboard_router.httpx, "post", lambda *a, **kw: called.append((a, kw)))
+
+    with pytest.raises(HTTPException) as exc:
+        dashboard_router._run_lab_recovery(42, "tenant-a")
+    assert exc.value.status_code == 503
+    assert "invalid encoding" in exc.value.detail
+    assert called == []
+
+
+def test_coordinator_request_reports_missing_service_key_without_fallback(monkeypatch):
+    monkeypatch.delenv("SERVICE_API_KEY", raising=False)
+    monkeypatch.setenv("JWT_SECRET_KEY", "jwt-secret-is-not-an-internal-service-key")
+    called = []
+    monkeypatch.setattr(dashboard_router.httpx, "post", lambda *a, **kw: called.append((a, kw)))
+
+    with pytest.raises(HTTPException) as exc:
+        dashboard_router._run_lab_recovery(42, "tenant-a")
+    assert exc.value.status_code == 503
+    assert "credentials are not configured" in exc.value.detail
+    assert called == []
 
 
 def test_lab_worker_crash_2_replicas_recommends_restart_pod_vs_1_replica_escalates(dashboard_client, db_session_factory, monkeypatch):
@@ -787,6 +874,10 @@ def test_escalation_hitl_detail_investigate_remediate_and_audit(dashboard_client
     with db_session_factory() as db:
         i = db.get(IncidentRecord, inc_id)
         i.status = "resolved"
+        verified_decision = db.get(RecoveryDecisionRecord, rej_id)
+        verified_decision.outcome_verified = True
+        verified_decision.app_verification_status = "passed"
+        verified_decision.app_verification_json = '{"verified": true, "status": "passed"}'
         db.commit()
     res = client.post(
         f"/dashboard/api/escalations/{esc.id}/resolve",

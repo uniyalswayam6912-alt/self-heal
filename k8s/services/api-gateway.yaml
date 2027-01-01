@@ -26,6 +26,12 @@ spec:
                 name: self-heal-config
             - secretRef:
                 name: self-heal-secrets
+          env:
+            - name: SERVICE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: self-heal-secrets
+                  key: SERVICE_API_KEY
           startupProbe:
             httpGet:
               path: /health/live

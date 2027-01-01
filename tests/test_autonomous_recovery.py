@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from backend.auth_service.database import SessionLocal
-from backend.observability.incidents import IncidentRecord
+from backend.observability.incidents import IncidentRecord, SystemStoryEvent
 from backend.recovery_coordinator.coordinator import RecoveryCoordinator
 from backend.recovery_coordinator.policies import PolicyConfig
 from backend.recovery_intelligence.escalation import (
@@ -149,6 +149,57 @@ def test_autonomous_pipeline_escalates_db_and_external_api_without_restarting():
     assert len(notified) == 2
 
 
+def test_repeated_autonomous_escalation_emits_one_story_event(monkeypatch):
+    monkeypatch.setenv("RECOVERY_KILL_SWITCH", "false")
+    tenant = f"story-dedupe-{datetime.now(timezone.utc).timestamp()}"
+    inc_id = _new_incident(
+        service="auth-service",
+        tenant_id=tenant,
+        failure_type="database_saturation",
+        severity="critical",
+    )
+    coord = RecoveryCoordinator(
+        session_factory=SessionLocal,
+        k8s_client=MagicMock(),
+        policy_config=PolicyConfig(cooldown_seconds=60, max_retries=2),
+    )
+    kwargs = {
+        "incident_id": inc_id,
+        "session_factory": SessionLocal,
+        "coordinator": coord,
+        "recommender": LLMRecommender(api_key=""),
+        "metrics_override": {"http_error_rate": 0.3},
+        "k8s_state_override": {"replicas": 2, "ready_replicas": 2},
+        "app_signals_override": {
+            "db_connections_pct": 96,
+            "postgres_healthy": True,
+            "redis_healthy": True,
+            "kafka_healthy": True,
+        },
+        "logs": ["ERROR too many clients already"],
+        "autonomy_enabled": True,
+        "notify_fn": lambda *args: ("sent", "test-notification"),
+    }
+
+    first = run_autonomous_recovery(**kwargs)
+    second = run_autonomous_recovery(**kwargs)
+    assert first["status"] == "escalated"
+    assert second["status"] == "escalated"
+    assert first["escalation_id"] == second["escalation_id"]
+
+    db = SessionLocal()
+    try:
+        events = db.query(SystemStoryEvent).filter_by(
+            incident_id=inc_id,
+            tenant_id=tenant,
+            event_type="escalated",
+        ).all()
+        assert len(events) == 1
+        assert events[0].idempotency_key == f"autonomous-escalated:{tenant}:{inc_id}"
+    finally:
+        db.close()
+
+
 def test_kill_switch_blocks_autonomous_and_coordinator_execution(monkeypatch):
     monkeypatch.setenv("RECOVERY_KILL_SWITCH", "true")
     mock_k8s = MagicMock()
@@ -268,6 +319,24 @@ def test_escalation_lifecycle_audit_and_tenant_isolation():
     assert acked.status == "acknowledged"
     assigned = assign_escalation(esc.id, "tenant-a", "dba-oncall", "alice", SessionLocal)
     assert assigned.assigned_to == "dba-oncall"
+
+    # A caller-supplied "passed" label without stored verification cannot resolve either record.
+    unverified = resolve_escalation(
+        esc.id,
+        "tenant-a",
+        "dba-oncall",
+        SessionLocal,
+        verified_status="passed",
+    )
+    assert unverified.status != "resolved"
+    assert unverified.human_verification_status == "inconclusive"
+    db = SessionLocal()
+    try:
+        incident = db.get(IncidentRecord, inc_id)
+        assert incident.status != "resolved"
+        assert incident.resolved_at is None
+    finally:
+        db.close()
 
     # Human-assisted resolution blocked when post-evidence shows unhealthy app
     bad_ev = OperationalEvidence(

@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.api_gateway.main import app as gateway_app
+from backend.dashboard.router import DashboardUser, get_dashboard_user
 from backend.auth_service.database import SessionLocal
 from backend.auth_service.main import app as auth_app
 from backend.background_job_service.models import Job
@@ -25,7 +26,11 @@ from backend.observability.incidents import IncidentRecord
 def reset_simulations(monkeypatch):
     monkeypatch.setenv("APP_ENV", "testing")
     monkeypatch.setenv("FAILURE_SIMULATION_ENABLED", "true")
+    gateway_app.dependency_overrides[get_dashboard_user] = lambda: DashboardUser(
+        user_id=1, email="operator@example.com", tenant_id="tenant-test"
+    )
     yield
+    gateway_app.dependency_overrides.pop(get_dashboard_user, None)
     clear_all_simulations()
 
 
@@ -87,6 +92,19 @@ def test_api_gateway_latency_and_http_errors_and_restoration():
         assert get_active_simulation("api-gateway") is None
 
 
+def test_gateway_simulation_routes_require_authentication():
+    gateway_app.dependency_overrides.pop(get_dashboard_user, None)
+    try:
+        with TestClient(gateway_app) as client:
+            payload = {"target_service": "api-gateway", "failure_type": "http_500", "duration_seconds": 10}
+            assert client.post("/simulations/start", json=payload).status_code == 401
+            assert client.post("/simulations/stop", json={"target_service": "api-gateway"}).status_code == 401
+    finally:
+        gateway_app.dependency_overrides[get_dashboard_user] = lambda: DashboardUser(
+            user_id=1, email="operator@example.com", tenant_id="tenant-test"
+        )
+
+
 def test_background_job_worker_crash_simulation_and_restoration():
     db = SessionLocal()
     try:
@@ -124,8 +142,8 @@ def test_background_job_worker_crash_simulation_and_restoration():
         assert inc is not None
         assert inc.affected_service == "background-job-worker"
         assert inc.failure_type == "sim:crash"
-        assert inc.status == "resolved"
-        assert inc.resolved_at is not None
+        assert inc.status == "open"
+        assert inc.resolved_at is None
         assert len(inc.recovery_histories) == 0
     finally:
         db.close()
@@ -178,7 +196,7 @@ def test_integration_service_timeout_429_500_simulations():
     assert get_active_simulation("integration-service") is None
 
 
-def test_simulation_auto_expires_and_resolves_incident_in_memory():
+def test_simulation_auto_expires_without_resolving_incident_in_memory():
     state = start_simulation("api-gateway", "http_500", duration_seconds=1, session_factory=SessionLocal)
     assert get_active_simulation("api-gateway", session_factory=SessionLocal) is not None
     time.sleep(1.1)
@@ -188,14 +206,14 @@ def test_simulation_auto_expires_and_resolves_incident_in_memory():
     try:
         inc = db.get(IncidentRecord, state["incident_id"])
         assert inc is not None
-        assert inc.status == "resolved"
-        assert inc.resolved_at is not None
+        assert inc.status == "open"
+        assert inc.resolved_at is None
         assert len(inc.recovery_histories) == 0
     finally:
         db.close()
 
 
-def test_simulation_auto_expires_and_resolves_incident_in_redis(monkeypatch):
+def test_simulation_auto_expires_without_resolving_incident_in_redis(monkeypatch):
     store: dict[str, str] = {}
 
     class FakeRedis:
@@ -223,8 +241,8 @@ def test_simulation_auto_expires_and_resolves_incident_in_redis(monkeypatch):
     try:
         inc = db.get(IncidentRecord, state["incident_id"])
         assert inc is not None
-        assert inc.status == "resolved"
-        assert inc.resolved_at is not None
+        assert inc.status == "open"
+        assert inc.resolved_at is None
         assert len(inc.recovery_histories) == 0
     finally:
         db.close()

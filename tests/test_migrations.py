@@ -39,6 +39,7 @@ def test_alembic_upgrade_downgrade_cycle(monkeypatch):
             "escalation_audit_logs",
             "anomaly_findings",
             "autonomy_policy_configs",
+            "system_story_events",
         }.issubset(tables)
 
         assert "owner_id" in {c["name"] for c in inspector.get_columns("projects")}
@@ -50,6 +51,9 @@ def test_alembic_upgrade_downgrade_cycle(monkeypatch):
         assert "attempt_number" in {c["name"] for c in inspector.get_columns("recovery_history")}
         assert "target_resource" in {c["name"] for c in inspector.get_columns("recovery_history")}
         assert "verification_status" in {c["name"] for c in inspector.get_columns("recovery_history")}
+        assert "idempotency_key" in {c["name"] for c in inspector.get_columns("system_story_events")}
+        story_event_indexes = {index["name"] for index in inspector.get_indexes("system_story_events")}
+        assert "ux_system_story_events_idempotency_key" in story_event_indexes
         engine.dispose()
 
         command.downgrade(cfg, "base")

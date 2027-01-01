@@ -30,30 +30,3 @@ roleRef:
   kind: Role
   name: recovery-coordinator-role
   apiGroup: rbac.authorization.k8s.io
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: self-heal-recovery-coordinator
-  namespace: self-heal
-rules:
-  - apiGroups: ["apps"]
-    resources: ["deployments"]
-    verbs: ["get"]
-  - apiGroups: [""]
-    resources: ["pods"]
-    verbs: ["get", "list", "delete"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: self-heal-recovery-coordinator
-  namespace: self-heal
-subjects:
-  - kind: ServiceAccount
-    name: default
-    namespace: self-heal
-roleRef:
-  kind: Role
-  name: self-heal-recovery-coordinator
-  apiGroup: rbac.authorization.k8s.io

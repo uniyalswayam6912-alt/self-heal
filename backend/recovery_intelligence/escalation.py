@@ -14,6 +14,7 @@ from backend.observability.incidents import (
     EscalationAuditLog,
     EscalationRecord,
     IncidentRecord,
+    RecoveryDecisionRecord,
 )
 from backend.recovery_intelligence.evidence import OperationalEvidence
 from backend.recovery_intelligence.verifier import verify_application_outcome
@@ -424,7 +425,7 @@ def resolve_escalation(
     db = session_factory()
     try:
         esc = _get_tenant_escalation(db, escalation_id, tenant_id)
-        verification_status = verified_status or "unverified"
+        verification_status = "inconclusive"
         if post_evidence is not None:
             outcome = verify_application_outcome(post_evidence, pod_ready=pod_ready, pre_evidence=pre_evidence)
             verification_status = outcome.status
@@ -442,6 +443,28 @@ def resolve_escalation(
                 db.commit()
                 db.refresh(esc)
                 return esc
+        else:
+            verified_record = db.scalar(
+                select(RecoveryDecisionRecord.id).where(
+                    RecoveryDecisionRecord.incident_id == esc.incident_id,
+                    RecoveryDecisionRecord.outcome_verified.is_(True),
+                )
+            )
+            if verified_status != "passed" or verified_record is None:
+                db.add(
+                    EscalationAuditLog(
+                        escalation_id=esc.id,
+                        tenant_id=tenant_id,
+                        event_type="verification_failed",
+                        actor=actor.strip(),
+                        details="Application-level recovery verification is required before resolution.",
+                    )
+                )
+                esc.human_verification_status = "inconclusive"
+                db.commit()
+                db.refresh(esc)
+                return esc
+            verification_status = "passed"
 
         now = datetime.now(timezone.utc)
         esc.status = "resolved"
@@ -450,7 +473,7 @@ def resolve_escalation(
         esc.human_verification_status = verification_status
 
         incident = db.get(IncidentRecord, esc.incident_id)
-        if incident is not None and (post_evidence is None or verification_status == "passed"):
+        if incident is not None and verification_status == "passed":
             incident.status = "resolved"
             incident.resolved_at = now
 

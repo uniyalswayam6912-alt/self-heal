@@ -98,6 +98,7 @@ def clean_tables():
             "recovery_authorizations",
             "recovery_decision_records",
             "recovery_history",
+            "system_story_events",
             "incident_records",
             "integration_logs",
             "integrations",

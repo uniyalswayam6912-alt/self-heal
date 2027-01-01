@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from backend.observability.incidents import SystemStoryEvent
 
@@ -34,6 +35,7 @@ def emit_story_event(
     detail: str = "",
     incident_id: int | None = None,
     source: str | None = None,
+    idempotency_key: str | None = None,
 ) -> int | None:
     """Append one story event. Never raises so event-write failures cannot affect recovery."""
     if session_factory is None:
@@ -49,11 +51,26 @@ def emit_story_event(
             status=str(status or "info")[:30],
             source=(str(source)[:40] if source else None),
             detail=sanitize_event_detail(detail),
+            idempotency_key=(str(idempotency_key)[:250] if idempotency_key else None),
         )
         db.add(ev)
         db.commit()
         db.refresh(ev)
         return ev.id
+    except IntegrityError:
+        if db is not None:
+            try:
+                db.rollback()
+                if idempotency_key:
+                    existing_id = db.scalar(
+                        select(SystemStoryEvent.id).where(
+                            SystemStoryEvent.idempotency_key == str(idempotency_key)[:250]
+                        )
+                    )
+                    if existing_id is not None:
+                        return existing_id
+            except Exception:
+                pass
     except Exception:
         logger.debug("Story event emit failed (non-fatal): %s/%s", node, event_type, exc_info=True)
         if db is not None:

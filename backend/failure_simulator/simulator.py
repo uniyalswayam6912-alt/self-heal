@@ -6,8 +6,6 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import redis
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
 
 from backend.observability.incidents import IncidentRecord
 
@@ -32,38 +30,6 @@ ALLOWED_FAILURE_TYPES = {
 
 _MEM_LOCK = threading.Lock()
 _MEM_STORE: dict[str, tuple[dict, float]] = {}
-_DEFAULT_SESSION_FACTORY = None
-
-
-def _get_default_session_factory():
-    global _DEFAULT_SESSION_FACTORY
-    if _DEFAULT_SESSION_FACTORY is None:
-        db_url = os.getenv("DATABASE_URL", "").strip()
-        if db_url:
-            engine = create_engine(db_url, pool_pre_ping=True)
-            _DEFAULT_SESSION_FACTORY = sessionmaker(bind=engine, autoflush=False, autocommit=False)
-    return _DEFAULT_SESSION_FACTORY
-
-
-def _resolve_incident(incident_id: int | None, session_factory=None) -> None:
-    if incident_id is None:
-        return
-    factory = session_factory or _get_default_session_factory()
-    if factory is None:
-        return
-    now = datetime.now(timezone.utc)
-    db = factory()
-    try:
-        incident = db.get(IncidentRecord, incident_id)
-        if incident is not None and incident.status != "resolved":
-            incident.status = "resolved"
-            incident.resolved_at = now
-            db.commit()
-    except Exception:
-        db.rollback()
-        logger.warning("Failed to resolve incident %s", incident_id, exc_info=True)
-    finally:
-        db.close()
 
 
 def is_simulation_allowed() -> bool:
@@ -91,7 +57,7 @@ def _set_state(target: str, state: dict, ttl_seconds: int) -> None:
     client = _get_redis_client()
     if client is not None:
         try:
-            # Keep key beyond duration_seconds so expiry can still resolve the IncidentRecord.
+            # Keep state long enough for clients to observe expiry and clear it.
             client.setex(f"{SIMULATION_KEY_PREFIX}{target}", ttl_seconds + 3600, json.dumps(state))
             return
         except Exception:
@@ -136,7 +102,6 @@ def get_active_simulation(target: str, session_factory=None) -> dict | None:
                 expires_at = datetime.fromisoformat(state["expires_at"])
                 if datetime.now(timezone.utc) >= expires_at:
                     client.delete(f"{SIMULATION_KEY_PREFIX}{target}")
-                    _resolve_incident(state.get("incident_id"), session_factory)
                     return None
                 return state
             return None
@@ -148,7 +113,6 @@ def get_active_simulation(target: str, session_factory=None) -> dict | None:
             except Exception:
                 pass
 
-    expired_incident_id: int | None = None
     with _MEM_LOCK:
         entry = _MEM_STORE.get(target)
         if entry is None:
@@ -156,11 +120,8 @@ def get_active_simulation(target: str, session_factory=None) -> dict | None:
         state, expires_at = entry
         if time.time() >= expires_at:
             _MEM_STORE.pop(target, None)
-            expired_incident_id = state.get("incident_id")
         else:
             return state
-
-    _resolve_incident(expired_incident_id, session_factory)
     return None
 
 
@@ -249,8 +210,6 @@ def stop_simulation(target_service: str, session_factory=None) -> dict:
 
     now = datetime.now(timezone.utc)
     incident_id = existing.get("incident_id") if existing else None
-    _resolve_incident(incident_id, session_factory)
-
     logger.info("Stopped failure simulation: target=%s incident_id=%s", target_service, incident_id)
     return {
         "target_service": target_service,

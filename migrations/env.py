@@ -27,6 +27,7 @@ from backend.observability.incidents import (  # noqa: F401
     RecoveryDecisionRecord,
     RecoveryHistory,
     RecoveryTargetLock,
+    SystemStoryEvent,
 )
 from backend.project_task_service.database import Base as ProjectBase
 from backend.project_task_service.models import Project, Task  # noqa: F401

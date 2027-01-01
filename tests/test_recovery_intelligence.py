@@ -23,6 +23,7 @@ from backend.recovery_intelligence.recommender import (
     parse_llm_response,
     recommend_with_rules,
 )
+from backend.recovery_intelligence.risk_policy import evaluate_risk_policy
 from backend.recovery_intelligence.safety import validate_recommendation
 from backend.recovery_intelligence.service import (
     approve_decision,
@@ -108,7 +109,7 @@ def test_llm_produces_different_recommendations_for_different_root_causes():
     def fake_call(evidence):
         if "exited" in " ".join(evidence.recent_logs):
             return json.dumps({
-                "diagnosed_root_cause": "worker_crash",
+                "diagnosed_root_cause": "worker_or_process_crash",
                 "recommended_action": "restart_deployment",
                 "requested_replicas": None,
                 "confidence": 0.9,
@@ -116,7 +117,7 @@ def test_llm_produces_different_recommendations_for_different_root_causes():
                 "supporting_evidence": ["ready_replicas=0"],
             })
         return json.dumps({
-            "diagnosed_root_cause": "db_pool_exhaustion",
+            "diagnosed_root_cause": "database_saturation",
             "recommended_action": "escalate",
             "requested_replicas": None,
             "confidence": 0.88,
@@ -133,7 +134,69 @@ def test_llm_produces_different_recommendations_for_different_root_causes():
     assert r2.recommended_action == "escalate"
 
 
-def test_malformed_unsupported_and_low_confidence_llm_responses_become_unknown():
+def _llm_payload(**overrides):
+    payload = {
+        "diagnosed_root_cause": "worker_or_process_crash",
+        "recommended_action": "restart_deployment",
+        "requested_replicas": None,
+        "confidence": 0.9,
+        "reasoning": "Worker process crash is supported by the supplied evidence.",
+        "supporting_evidence": ["worker process exited"],
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_llm_response_with_exact_policy_code_and_all_fields_is_accepted():
+    ev = OperationalEvidence(
+        incident_id=1,
+        affected_service="background-job-worker",
+        severity="high",
+        incident_status="open",
+        failure_signal="worker_or_process_crash",
+        description="Worker exited unexpectedly.",
+        recent_logs=["worker process exited"],
+    )
+    rec = parse_llm_response(json.dumps(_llm_payload()), ev, "test-model")
+    assert rec.recommender_source == "llm"
+    assert rec.model_name == "test-model"
+    assert rec.diagnosed_root_cause == "worker_or_process_crash"
+    assert rec.recommended_action == "restart_deployment"
+
+
+def test_llm_recommendation_remains_subject_to_independent_deterministic_policy():
+    ev = OperationalEvidence(
+        incident_id=3,
+        affected_service="auth-service",
+        severity="critical",
+        incident_status="open",
+        failure_signal="database_saturation",
+        description="Database connection pool is saturated.",
+        app_signals={"db_connections_pct": 97},
+    )
+    rec = parse_llm_response(
+        json.dumps(
+            _llm_payload(
+                diagnosed_root_cause="database_saturation",
+                recommended_action="restart_deployment",
+                reasoning="Restart proposed despite database saturation.",
+            )
+        ),
+        ev,
+        "test-model",
+    )
+    policy = evaluate_risk_policy(
+        rec.diagnosed_root_cause,
+        rec.recommended_action,
+        rec.target_service,
+        recommender_source=rec.recommender_source,
+    )
+    assert rec.recommender_source == "llm"
+    assert policy.requires_escalation is True
+    assert policy.autonomy_eligible is False
+
+
+def test_llm_response_rejects_unknown_codes_malformed_json_and_missing_fields():
     ev = OperationalEvidence(
         incident_id=1,
         affected_service="auth-service",
@@ -147,28 +210,38 @@ def test_malformed_unsupported_and_low_confidence_llm_responses_become_unknown()
     with pytest.raises(ValueError):
         parse_llm_response("not valid json {{{", ev, "test-model")
 
-    with pytest.raises(ValueError):
-        parse_llm_response(json.dumps({
-            "diagnosed_root_cause": "bad",
-            "recommended_action": "delete_database",
-            "confidence": 0.95,
-            "reasoning": "Trying destructive action",
-        }), ev, "test-model")
+    with pytest.raises(ValueError, match="Unsupported LLM diagnosed_root_cause"):
+        parse_llm_response(
+            json.dumps(_llm_payload(diagnosed_root_cause="free_form_diagnosis")), ev, "test-model"
+        )
 
-    # Low confidence downgrades to unknown
-    low = parse_llm_response(json.dumps({
-        "diagnosed_root_cause": "unclear",
-        "recommended_action": "restart_deployment",
-        "confidence": 0.25,
-        "reasoning": "Guessing without clear cause",
-    }), ev, "test-model")
-    assert low.recommended_action == "unknown"
+    missing = _llm_payload()
+    del missing["supporting_evidence"]
+    with pytest.raises(ValueError, match="schema mismatch"):
+        parse_llm_response(json.dumps(missing), ev, "test-model")
+
+    with pytest.raises(ValueError, match="Unsupported LLM recommended_action"):
+        parse_llm_response(
+            json.dumps(_llm_payload(recommended_action="delete_database")), ev, "test-model"
+        )
+
+    with pytest.raises(ValueError, match="below minimum"):
+        parse_llm_response(
+            json.dumps(_llm_payload(confidence=0.25)), ev, "test-model"
+        )
 
     # LLMRecommender catches invalid response and returns unknown (never crashes or executes)
     llm = LLMRecommender(api_key="fake-key", model="test-model")
     with patch.object(llm, "_call_llm", return_value="INVALID JSON"):
         rec = llm.recommend(ev)
     assert rec.recommended_action == "unknown"
+    assert rec.recommender_source == "llm_rejected"
+
+    low_llm = LLMRecommender(api_key="fake-key", model="test-model")
+    with patch.object(low_llm, "_call_llm", return_value=json.dumps(_llm_payload(confidence=0.25))):
+        low_rec = low_llm.recommend(ev)
+    assert low_rec.recommended_action == "unknown"
+    assert low_rec.recommender_source == "llm_rejected"
 
     # Missing telemetry produces unknown even without LLM
     empty_ev = OperationalEvidence(
@@ -180,6 +253,11 @@ def test_malformed_unsupported_and_low_confidence_llm_responses_become_unknown()
         description="",
     )
     assert recommend_with_rules(empty_ev).recommended_action == "unknown"
+    no_call_llm = LLMRecommender(api_key="fake-key", model="test-model")
+    with patch.object(no_call_llm, "_call_llm", side_effect=AssertionError("must not call LLM")):
+        no_call = no_call_llm.recommend(empty_ev)
+    assert no_call.recommender_source == "rule_fallback"
+    assert no_call.model_name is None
 
 
 def test_safety_layer_rejects_unsafe_rbac_db_saturation_and_coordinator_violations():
@@ -205,6 +283,41 @@ def test_safety_layer_rejects_unsafe_rbac_db_saturation_and_coordinator_violatio
     s_db = validate_recommendation(bad_restart, ev_db, attempt_count=0, last_attempt_at=None)
     assert s_db.approved_for_execution is False
     assert any("DB connection" in r for r in s_db.reasons)
+
+    ev_worker_no_heartbeat = OperationalEvidence(
+        incident_id=101,
+        affected_service="background-job-worker",
+        severity="high",
+        incident_status="open",
+        failure_signal="worker_or_process_crash",
+        description="No worker heartbeat is healthy.",
+        k8s_state={"replicas": 2, "ready_replicas": 2},
+        app_signals={
+            "worker_heartbeats": {
+                "status": "unhealthy",
+                "healthy_workers": [],
+                "stale_workers": ["worker-a", "worker-b"],
+            },
+            "worker_heartbeats_healthy": False,
+        },
+    )
+    stale_k8s_restart = RecoveryRecommendation(
+        diagnosed_root_cause="worker_or_process_crash",
+        recommended_action="restart_pod",
+        target_service="background-job-worker",
+        requested_replicas=None,
+        confidence=0.9,
+        reasoning="Kubernetes reports ready replicas, but app heartbeats report none healthy.",
+        evidence_fingerprint=ev_worker_no_heartbeat.evidence_fingerprint(),
+    )
+    worker_safety = validate_recommendation(
+        stale_k8s_restart,
+        ev_worker_no_heartbeat,
+        attempt_count=0,
+        last_attempt_at=None,
+    )
+    assert worker_safety.approved_for_execution is False
+    assert any("healthy remaining worker heartbeat" in reason for reason in worker_safety.reasons)
 
     # Infra target outside RBAC
     ev_pg = OperationalEvidence(
@@ -266,10 +379,13 @@ def test_human_approval_required_fingerprint_bound_and_stale_rejected():
         recommender=rec_engine,
         metrics_override={"job_failure_rate": 0.4},
         k8s_state_override={"replicas": 2, "ready_replicas": 1},
-        app_signals_override={},
+        app_signals_override={
+            "worker_heartbeats": {"status": "degraded", "healthy_workers": ["worker-b"], "stale_workers": ["worker-a"]},
+            "worker_heartbeats_healthy": False,
+        },
         logs=["ERROR worker exited unexpectedly"],
     )
-    assert decision.recommender_source == "rule_based"
+    assert decision.recommender_source == "rule_fallback"
     assert decision.recommended_action == "restart_pod"
     assert decision.safety_approved is True
 
@@ -338,7 +454,10 @@ def test_app_level_verification_detects_false_recovery_and_records_verified_outc
         recommender=LLMRecommender(api_key=""),
         metrics_override={"job_failure_rate": 0.4},
         k8s_state_override={"replicas": 2, "ready_replicas": 1},
-        app_signals_override={},
+        app_signals_override={
+            "worker_heartbeats": {"status": "degraded", "healthy_workers": ["worker-b"], "stale_workers": ["worker-a"]},
+            "worker_heartbeats_healthy": False,
+        },
         logs=["ERROR worker exited unexpectedly"],
     )
     _, auth_token = approve_decision(decision.id, "operator", decision.recommendation_fingerprint, SessionLocal)
@@ -359,7 +478,10 @@ def test_app_level_verification_detects_false_recovery_and_records_verified_outc
         authorization_token=auth_token,
         metrics_override={"job_failure_rate": 0.4},
         k8s_state_override={"replicas": 2, "ready_replicas": 1},
-        app_signals_override={},
+        app_signals_override={
+            "worker_heartbeats": {"status": "degraded", "healthy_workers": ["worker-b"], "stale_workers": ["worker-a"]},
+            "worker_heartbeats_healthy": False,
+        },
         logs=["ERROR worker exited unexpectedly"],
         post_metrics_override={"job_failure_rate": 0.0, "kafka_consumer_lag": 2, "http_error_rate": 0.0},
         post_k8s_state_override={"replicas": 2, "ready_replicas": 2},
@@ -392,7 +514,10 @@ def test_coordinator_blocks_direct_approved_action_bypass():
         recommender=LLMRecommender(api_key=""),
         metrics_override={"job_failure_rate": 0.4},
         k8s_state_override={"replicas": 2, "ready_replicas": 1},
-        app_signals_override={},
+        app_signals_override={
+            "worker_heartbeats": {"status": "degraded", "healthy_workers": ["worker-b"], "stale_workers": ["worker-a"]},
+            "worker_heartbeats_healthy": False,
+        },
         logs=["ERROR worker exited unexpectedly"],
     )
 

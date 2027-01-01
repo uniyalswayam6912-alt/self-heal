@@ -3,6 +3,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import yaml
+import pytest
 
 from backend.auth_service.database import SessionLocal
 from backend.observability.incidents import IncidentRecord, RecoveryHistory
@@ -340,6 +341,89 @@ def test_repeated_incidents_do_not_bypass_retry_limit_or_cooldown():
     assert dec.safety_approved is False
 
 
+def test_new_incident_can_recover_after_target_cooldown_but_incident_retry_limit_remains():
+    cfg = PolicyConfig(cooldown_seconds=60, max_retries=1, timeout_seconds=5)
+    db = SessionLocal()
+    try:
+        prior = IncidentRecord(
+            failure_type="worker_or_process_crash",
+            severity="high",
+            affected_service="background-job-worker",
+            status="open",
+            description="prior incident",
+        )
+        fresh = IncidentRecord(
+            failure_type="worker_or_process_crash",
+            severity="high",
+            affected_service="background-job-worker",
+            status="open",
+            description="new incident after cooldown",
+        )
+        db.add_all([prior, fresh])
+        db.commit()
+        db.refresh(prior)
+        db.refresh(fresh)
+        fresh_id = fresh.id
+        db.add(
+            RecoveryHistory(
+                incident_id=prior.id,
+                recovery_action="restart_pod",
+                attempt_number=1,
+                outcome="failed",
+                started_at=datetime.now(timezone.utc) - timedelta(seconds=61),
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    recommendation = recommend_for_incident(
+        incident_id=fresh_id,
+        session_factory=SessionLocal,
+        recommender=LLMRecommender(api_key=""),
+        policy_config=cfg,
+        metrics_override={"job_failure_rate": 0.2},
+        k8s_state_override={"replicas": 2, "ready_replicas": 1},
+        app_signals_override={
+            "worker_heartbeats": {"status": "degraded", "healthy_workers": ["worker-healthy"], "stale_workers": ["worker-stale"]},
+            "worker_heartbeats_healthy": False,
+        },
+        logs=["worker exited unexpectedly"],
+    )
+    assert recommendation.safety_approved is True
+
+    db = SessionLocal()
+    try:
+        db.add(
+            RecoveryHistory(
+                incident_id=fresh_id,
+                recovery_action="restart_pod",
+                attempt_number=1,
+                outcome="failed",
+                started_at=datetime.now(timezone.utc) - timedelta(seconds=61),
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    repeated = recommend_for_incident(
+        incident_id=fresh_id,
+        session_factory=SessionLocal,
+        recommender=LLMRecommender(api_key=""),
+        policy_config=cfg,
+        metrics_override={"job_failure_rate": 0.2},
+        k8s_state_override={"replicas": 2, "ready_replicas": 1},
+        app_signals_override={
+            "worker_heartbeats": {"status": "degraded", "healthy_workers": ["worker-healthy"], "stale_workers": ["worker-stale"]},
+            "worker_heartbeats_healthy": False,
+        },
+        logs=["worker exited unexpectedly"],
+    )
+    assert repeated.safety_approved is False
+    assert any("Retry limit reached" in reason for reason in __import__("json").loads(repeated.safety_reasons_json))
+
+
 def test_scale_deployment_stops_at_max_replicas():
     db = SessionLocal()
     try:
@@ -379,7 +463,8 @@ def test_grafana_uses_secret_and_coordinator_stays_single_replica():
     assert "valueFrom" in env["GF_SECURITY_ADMIN_USER"]
     assert "valueFrom" in env["GF_SECURITY_ADMIN_PASSWORD"]
 
-    coord_dep = yaml.safe_load(Path("k8s/recovery/deployment.yaml").read_text())
+    recovery_docs = list(yaml.safe_load_all(Path("k8s/recovery/deployment.yaml").read_text()))
+    coord_dep = next(d for d in recovery_docs if d["kind"] == "Deployment")
     assert coord_dep["spec"]["replicas"] == 1
 
 
@@ -416,3 +501,191 @@ def test_k8s_client_rewrites_localhost_kubeconfig_inside_container(monkeypatch):
 
     assert captured["host"] == "https://host.docker.internal:59389"
     assert captured["tls_server_name"] == "localhost"
+
+
+def test_coordinator_rejects_invalid_service_key_encoding(monkeypatch):
+    from fastapi import HTTPException
+    from backend.recovery_coordinator.api import _authorize
+
+    monkeypatch.setenv("SERVICE_API_KEY", "bad\ufffdkey")
+    with pytest.raises(HTTPException) as exc:
+        _authorize("bad-key")
+    assert exc.value.status_code == 503
+    assert "invalid encoding" in exc.value.detail
+
+
+def test_lab_recovery_reopens_unverified_simulation_incident_after_expiry(monkeypatch):
+    import json
+    from fastapi import HTTPException
+    from backend.observability.incidents import RecoveryDecisionRecord
+    from backend.recovery_coordinator import api as coordinator_api
+    from backend.recovery_coordinator.api import LabRecoveryRequest
+    from backend.recovery_intelligence import service as ri_service
+
+    db = SessionLocal()
+    try:
+        inc = IncidentRecord(
+            tenant_id="tenant-lab",
+            failure_type="worker_or_process_crash",
+            severity="high",
+            affected_service="background-job-worker",
+            status="resolved",
+            description=json.dumps({"simulated": True, "duration_seconds": 20}),
+        )
+        db.add(inc)
+        db.commit()
+        db.refresh(inc)
+        inc_id = inc.id
+    finally:
+        db.close()
+
+    called = []
+    monkeypatch.setenv("SERVICE_API_KEY", "test-internal-service-key")
+    monkeypatch.setattr(coordinator_api, "_session_factory", lambda: SessionLocal)
+    monkeypatch.setattr(coordinator_api, "RecoveryCoordinator", lambda session_factory: object())
+    monkeypatch.setattr(
+        ri_service,
+        "run_autonomous_recovery",
+        lambda **kwargs: (called.append(kwargs["incident_id"]) or {"status": "escalated"}),
+    )
+
+    response = coordinator_api.recover_lab_incident(
+        LabRecoveryRequest(incident_id=inc_id, tenant_id="tenant-lab"),
+        x_service_token="test-internal-service-key",
+    )
+    assert response["status"] == "escalated"
+    assert called == [inc_id]
+    db = SessionLocal()
+    try:
+        incident = db.get(IncidentRecord, inc_id)
+        assert incident.status == "open"
+        assert incident.resolved_at is None
+    finally:
+        db.close()
+
+
+def test_lab_recovery_still_rejects_verified_resolved_incident(monkeypatch):
+    import json
+    from fastapi import HTTPException
+    from backend.observability.incidents import RecoveryDecisionRecord
+    from backend.recovery_coordinator import api as coordinator_api
+    from backend.recovery_coordinator.api import LabRecoveryRequest
+
+    db = SessionLocal()
+    try:
+        inc = IncidentRecord(
+            tenant_id="tenant-lab",
+            failure_type="worker_or_process_crash",
+            severity="high",
+            affected_service="background-job-worker",
+            status="resolved",
+            description=json.dumps({"simulated": True, "duration_seconds": 20}),
+        )
+        db.add(inc)
+        db.commit()
+        db.refresh(inc)
+        inc_id = inc.id
+        db.add(RecoveryDecisionRecord(
+            tenant_id="tenant-lab",
+            incident_id=inc_id,
+            recommender_source="rule_fallback",
+            evidence_json="{}",
+            evidence_fingerprint="verified-evidence",
+            diagnosed_root_cause="worker_or_process_crash",
+            recommended_action="restart_pod",
+            target_service="background-job-worker",
+            confidence=0.8,
+            reasoning="Verified recovery.",
+            recommendation_fingerprint="verified-recommendation",
+            safety_approved=True,
+            outcome_verified=True,
+        ))
+        db.commit()
+    finally:
+        db.close()
+
+    monkeypatch.setenv("SERVICE_API_KEY", "test-internal-service-key")
+    monkeypatch.setattr(coordinator_api, "_session_factory", lambda: SessionLocal)
+    with pytest.raises(HTTPException) as exc:
+        coordinator_api.recover_lab_incident(
+            LabRecoveryRequest(incident_id=inc_id, tenant_id="tenant-lab"),
+            x_service_token="test-internal-service-key",
+        )
+    assert exc.value.status_code == 409
+
+
+def test_lab_recovery_rejects_stale_unverified_simulation_incident(monkeypatch):
+    import json
+    from datetime import timedelta
+    from fastapi import HTTPException
+    from backend.recovery_coordinator import api as coordinator_api
+    from backend.recovery_coordinator.api import LabRecoveryRequest
+
+    db = SessionLocal()
+    try:
+        inc = IncidentRecord(
+            tenant_id="tenant-lab",
+            failure_type="worker_or_process_crash",
+            severity="high",
+            affected_service="background-job-worker",
+            status="resolved",
+            description=json.dumps({"simulated": True, "duration_seconds": 20}),
+            detected_at=datetime.now(timezone.utc) - timedelta(minutes=10),
+        )
+        db.add(inc)
+        db.commit()
+        db.refresh(inc)
+        inc_id = inc.id
+    finally:
+        db.close()
+
+    monkeypatch.setenv("SERVICE_API_KEY", "test-internal-service-key")
+    monkeypatch.setenv("EVIDENCE_MAX_AGE_SECONDS", "120")
+    monkeypatch.setattr(coordinator_api, "_session_factory", lambda: SessionLocal)
+    with pytest.raises(HTTPException) as exc:
+        coordinator_api.recover_lab_incident(
+            LabRecoveryRequest(incident_id=inc_id, tenant_id="tenant-lab"),
+            x_service_token="test-internal-service-key",
+        )
+    assert exc.value.status_code == 409
+
+
+def test_lab_recovery_does_not_duplicate_coordinator_loop_claim(monkeypatch):
+    from datetime import datetime, timezone
+    from backend.recovery_coordinator import api as coordinator_api
+    from backend.recovery_coordinator.api import LabRecoveryRequest
+    from backend.recovery_intelligence import service as ri_service
+
+    db = SessionLocal()
+    try:
+        inc = IncidentRecord(
+            tenant_id="tenant-lab",
+            failure_type="worker_or_process_crash",
+            severity="high",
+            affected_service="background-job-worker",
+            status="open",
+            description='{"simulated": true, "duration_seconds": 20}',
+            processing_claim_owner="coordinator-loop-test",
+            processing_claimed_at=datetime.now(timezone.utc),
+        )
+        db.add(inc)
+        db.commit()
+        db.refresh(inc)
+        inc_id = inc.id
+    finally:
+        db.close()
+
+    called = []
+    monkeypatch.setenv("SERVICE_API_KEY", "test-internal-service-key")
+    monkeypatch.setattr(coordinator_api, "_session_factory", lambda: SessionLocal)
+    monkeypatch.setattr(
+        ri_service,
+        "run_autonomous_recovery",
+        lambda **kwargs: called.append(kwargs["incident_id"]),
+    )
+    result = coordinator_api.recover_lab_incident(
+        LabRecoveryRequest(incident_id=inc_id, tenant_id="tenant-lab"),
+        x_service_token="test-internal-service-key",
+    )
+    assert result["status"] == "in_progress"
+    assert called == []

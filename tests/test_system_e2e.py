@@ -636,7 +636,7 @@ def test_worker_identity_and_degraded_heartbeat_recommender_regression(monkeypat
     sig_starting = ev_mod._collect_app_signals(_DummyDB())
     assert "worker_heartbeats_healthy" not in sig_starting
 
-    # 3. "degraded" heartbeats with healthy remaining replica -> LLMRecommender(api_key="") returns restart_pod (rule_based), NOT unknown
+    # 3. "degraded" heartbeats with healthy remaining replica -> LLMRecommender(api_key="") returns restart_pod (rule_fallback), NOT unknown
     monkeypatch.setattr(
         health,
         "check_worker_heartbeats",
@@ -659,7 +659,7 @@ def test_worker_identity_and_degraded_heartbeat_recommender_regression(monkeypat
     rec = LLMRecommender(api_key="").recommend(ev)
     assert rec.diagnosed_root_cause == "worker_or_process_crash"
     assert rec.recommended_action == "restart_pod"
-    assert rec.recommender_source == "rule_based"
+    assert rec.recommender_source == "rule_fallback"
 
     # 4. Single-replica worker without healthy remaining replica must NOT authorize restart_pod (returns unknown)
     ev_single = ev_mod.OperationalEvidence(
@@ -670,11 +670,27 @@ def test_worker_identity_and_degraded_heartbeat_recommender_regression(monkeypat
         failure_signal="worker_or_process_crash",
         description="Single worker stale",
         metrics={"http_error_rate": 0.0},
-        k8s_state={"replicas": 1, "ready_replicas": 0},
+        # Kubernetes readiness may be stale; zero healthy application heartbeats must block restart_pod.
+        k8s_state={"replicas": 2, "ready_replicas": 2},
         app_signals={"worker_heartbeats": {"status": "unhealthy", "healthy_workers": [], "stale_workers": ["worker-a"]}, "worker_heartbeats_healthy": False},
     )
+    from backend.recovery_intelligence.recommender import recommend_with_rules
+    from backend.recovery_intelligence.risk_policy import evaluate_risk_policy
+
+    baseline_single = recommend_with_rules(ev_single, source="rule_based")
+    assert baseline_single.recommended_action == "restart_deployment"
     rec_single = LLMRecommender(api_key="").recommend(ev_single)
     assert rec_single.recommended_action == "unknown"
+    assert rec_single.recommender_source == "llm_unavailable"
+    risk_single = evaluate_risk_policy(
+        rec_single.diagnosed_root_cause,
+        rec_single.recommended_action,
+        rec_single.target_service,
+        recommender_source=rec_single.recommender_source,
+        autonomy_enabled=True,
+    )
+    assert risk_single.requires_escalation is True
+    assert risk_single.autonomy_eligible is False
 
 
 def test_worker_pod_identity_mapping_and_mismatch_protection(monkeypatch):
@@ -891,7 +907,7 @@ def test_circuit_breaker_does_not_double_count_coordinator_failure(tmp_path):
         assert "403 Forbidden" in (cb.last_reason or "")
 
 
-def test_rbac_manifest_persists_self_heal_recovery_coordinator_role_and_binding():
+def test_rbac_manifest_does_not_grant_kubernetes_permissions_to_default_service_account():
     from pathlib import Path
     import yaml
 
@@ -899,17 +915,10 @@ def test_rbac_manifest_persists_self_heal_recovery_coordinator_role_and_binding(
     roles = {d["metadata"]["name"]: d for d in docs if d and d.get("kind") == "Role"}
     bindings = {d["metadata"]["name"]: d for d in docs if d and d.get("kind") == "RoleBinding"}
 
-    assert "self-heal-recovery-coordinator" in roles
-    role = roles["self-heal-recovery-coordinator"]
-    assert role["metadata"]["namespace"] == "self-heal"
-    rule_map = {(tuple(r["apiGroups"]), tuple(r["resources"])): set(r["verbs"]) for r in role["rules"]}
-    assert rule_map[(("apps",), ("deployments",))] == {"get"}
-    assert rule_map[(("",), ("pods",))] == {"get", "list", "delete"}
-
-    assert "self-heal-recovery-coordinator" in bindings
-    binding = bindings["self-heal-recovery-coordinator"]
-    assert binding["roleRef"]["name"] == "self-heal-recovery-coordinator"
-    assert binding["subjects"] == [{"kind": "ServiceAccount", "name": "default", "namespace": "self-heal"}]
+    assert "self-heal-recovery-coordinator" not in roles
+    assert "self-heal-recovery-coordinator" not in bindings
+    binding = bindings["recovery-coordinator-binding"]
+    assert binding["subjects"] == [{"kind": "ServiceAccount", "name": "recovery-coordinator", "namespace": "self-heal"}]
 
 
 def test_safety_rejected_decision_cannot_execute_even_if_marked_approved(tmp_path):

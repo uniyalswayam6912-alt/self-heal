@@ -38,7 +38,6 @@ from backend.recovery_intelligence.risk_policy import (
 )
 from backend.recovery_intelligence.service import (
     approve_decision,
-    execute_approved_decision,
 )
 
 from backend.observability.story_events import emit_story_event, list_story_events
@@ -623,7 +622,6 @@ def execute_dashboard_decision(
 ):
     sf = _get_session_factory()
     db = sf()
-    policy_cfg = PolicyConfig()
     try:
         rec = db.get(RecoveryDecisionRecord, decision_id)
         if rec is None:
@@ -634,21 +632,10 @@ def execute_dashboard_decision(
         if pol is not None:
             if pol.kill_switch:
                 raise HTTPException(status_code=409, detail="Recovery kill switch is active for tenant")
-            policy_cfg = PolicyConfig(
-                cooldown_seconds=max(SERVER_MIN_COOLDOWN_SECONDS, min(pol.cooldown_seconds, SERVER_MAX_COOLDOWN_SECONDS)),
-                max_retries=max(1, min(pol.max_retries, SERVER_MAX_RETRIES)),
-                max_replicas=max(1, min(pol.max_replicas, SERVER_MAX_REPLICAS)),
-            )
     finally:
         db.close()
 
-    coord = RecoveryCoordinator(session_factory=sf, policy_config=policy_cfg)
-    res = execute_approved_decision(
-        decision_id=decision_id,
-        session_factory=sf,
-        coordinator=coord,
-        authorization_token=body.authorization_token,
-    )
+    res = _execute_coordinator_decision(decision_id, user.tenant_id, body.authorization_token)
     logger.info("Dashboard execution triggered for decision #%s by %s: %s", decision_id, user.email, res.get("status") or res.get("coordinator_result"))
     return res
 
@@ -870,21 +857,12 @@ def remediate_dashboard_escalation(
         if dec.approval_status != "approved" or dec.approved_fingerprint != body.fingerprint:
             raise HTTPException(status_code=403, detail="Explicit valid human authorization is required")
         pol = db.scalar(select(AutonomyPolicyRecord).where(AutonomyPolicyRecord.tenant_id == user.tenant_id))
-        policy_cfg = PolicyConfig() if pol is None else PolicyConfig(
-            cooldown_seconds=max(SERVER_MIN_COOLDOWN_SECONDS, min(pol.cooldown_seconds, SERVER_MAX_COOLDOWN_SECONDS)),
-            max_retries=max(1, min(pol.max_retries, SERVER_MAX_RETRIES)),
-            max_replicas=max(1, min(pol.max_replicas, SERVER_MAX_REPLICAS)),
-        )
+        if pol is not None and pol.kill_switch:
+            raise HTTPException(status_code=409, detail="Recovery kill switch is active for tenant")
     finally:
         db.close()
 
-    coord = RecoveryCoordinator(session_factory=sf, policy_config=policy_cfg)
-    res = execute_approved_decision(
-        decision_id=body.decision_id,
-        session_factory=sf,
-        coordinator=coord,
-        authorization_token=body.authorization_token,
-    )
+    res = _execute_coordinator_decision(body.decision_id, user.tenant_id, body.authorization_token)
 
     db = sf()
     try:
@@ -953,7 +931,7 @@ def resolve_dashboard_escalation(
             )
             .order_by(RecoveryDecisionRecord.id.desc())
         )
-        if (inc is None or inc.status != "resolved") and verified_dec is None:
+        if verified_dec is None:
             raise HTTPException(
                 status_code=409,
                 detail="Cannot resolve escalation before application-level recovery is verified",
@@ -1148,6 +1126,51 @@ def get_lab_status(user: DashboardUser = Depends(get_dashboard_user)):
     }
 
 
+def _coordinator_post(path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    coordinator_url = os.getenv("RECOVERY_COORDINATOR_URL", "http://recovery-coordinator:8000").rstrip("/")
+    service_token = os.getenv("SERVICE_API_KEY", "").strip()
+    if not service_token:
+        raise HTTPException(status_code=503, detail="Recovery Coordinator credentials are not configured")
+    if not service_token.isascii() or any(ord(char) < 33 or ord(char) > 126 for char in service_token):
+        raise HTTPException(status_code=503, detail="Recovery Coordinator credentials have invalid encoding")
+    try:
+        response = httpx.post(
+            f"{coordinator_url}{path}",
+            json=payload,
+            headers={"X-Service-Token": service_token},
+            # Worker application-level canary verification is bounded at 65 seconds.
+            timeout=90.0,
+        )
+        response.raise_for_status()
+        return response.json()
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(status_code=exc.response.status_code, detail="Recovery Coordinator rejected request")
+    except httpx.RequestError as exc:
+        raise HTTPException(status_code=503, detail="Recovery Coordinator unavailable") from exc
+
+
+def _run_lab_recovery(
+    incident_id: int,
+    tenant_id: str,
+    metrics_override: dict[str, float] | None = None,
+    app_signals_override: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return _coordinator_post("/internal/lab/recover", {
+        "incident_id": incident_id,
+        "tenant_id": tenant_id,
+        "metrics_override": metrics_override,
+        "app_signals_override": app_signals_override,
+    })
+
+
+def _execute_coordinator_decision(decision_id: int, tenant_id: str, authorization_token: str | None) -> dict[str, Any]:
+    return _coordinator_post("/internal/decisions/execute", {
+        "decision_id": decision_id,
+        "tenant_id": tenant_id,
+        "authorization_token": authorization_token,
+    })
+
+
 @router.post("/api/lab/trigger")
 def trigger_lab_scenario(
     body: LabTriggerRequest,
@@ -1155,7 +1178,7 @@ def trigger_lab_scenario(
 ):
     from backend.failure_simulator.simulator import assert_simulation_allowed, start_simulation
     from backend.observability.health import check_worker_heartbeats, expire_worker_heartbeat
-    from backend.recovery_intelligence.service import recommend_for_incident, run_autonomous_recovery
+    from backend.recovery_intelligence.service import recommend_for_incident
 
     try:
         assert_simulation_allowed()
@@ -1380,16 +1403,15 @@ def trigger_lab_scenario(
     )
 
     # 2. Run Self-Heal intelligence & safety pipeline (real telemetry only, never bypassing policies).
-    coord = RecoveryCoordinator(session_factory=sf)
     if body.auto_recover and inc_id is not None:
-        outcome = run_autonomous_recovery(
-            incident_id=inc_id,
-            session_factory=sf,
-            coordinator=coord,
+        outcome = _run_lab_recovery(
+            inc_id,
+            user.tenant_id,
             metrics_override=real_metrics_override,
             app_signals_override=real_app_signals_override,
         )
     elif inc_id is not None:
+        coord = RecoveryCoordinator(session_factory=sf)
         dec = recommend_for_incident(
             incident_id=inc_id,
             session_factory=sf,

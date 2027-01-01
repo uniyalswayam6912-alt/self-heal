@@ -6,7 +6,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import httpx
-from sqlalchemy import create_engine, select, update
+from sqlalchemy import create_engine, func, select, update
 from sqlalchemy.orm import sessionmaker
 
 from backend.observability.health import check_worker_heartbeats, remove_worker_heartbeat
@@ -138,6 +138,9 @@ class RecoveryCoordinator:
                 if existing is not None:
                     continue
                 incident = IncidentRecord(
+                    # Service-wide detectors have no authenticated tenant context;
+                    # use the system tenant so its persisted autonomy policy applies.
+                    tenant_id="default",
                     failure_type=item["failure_type"],
                     severity=item["severity"],
                     affected_service=item["affected_service"],
@@ -269,21 +272,19 @@ class RecoveryCoordinator:
             effective_ev_fp = evidence_fingerprint or record.evidence_fingerprint
 
             # Cross-incident cooldown & retry limits.
-            window_cutoff = datetime.now(timezone.utc) - timedelta(
-                seconds=max(self.policy_config.cooldown_seconds * max(self.policy_config.max_retries, 1), 300)
-            )
-            histories = db.scalars(
+            attempt_count = db.scalar(
+                select(func.count(RecoveryHistory.id)).where(RecoveryHistory.incident_id == incident.id)
+            ) or 0
+            last_target_attempt_at = db.scalar(
                 select(RecoveryHistory)
                 .join(IncidentRecord, RecoveryHistory.incident_id == IncidentRecord.id)
                 .where(
                     IncidentRecord.affected_service == target,
-                    RecoveryHistory.started_at >= window_cutoff,
                 )
                 .order_by(RecoveryHistory.started_at.desc())
-            ).all()
-
-            attempt_count = len(histories)
-            last_attempt_at = histories[0].started_at if histories else None
+                .limit(1)
+            )
+            last_attempt_at = last_target_attempt_at.started_at if last_target_attempt_at else None
 
             # Re-run deterministic safety validation immediately before execution.
             ev_dict = json.loads(record.evidence_json or "{}")

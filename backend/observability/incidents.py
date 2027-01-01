@@ -344,6 +344,7 @@ class SystemStoryEvent(ObservabilityBase):
     status: Mapped[str] = mapped_column(String(30), nullable=False, default="info")
     source: Mapped[str | None] = mapped_column(String(40), nullable=True)
     detail: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    idempotency_key: Mapped[str | None] = mapped_column(String(250), nullable=True, unique=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),

@@ -12,6 +12,7 @@ services:
       BACKGROUND_JOB_SERVICE_URL: http://background-job-service:8000
       NOTIFICATION_SERVICE_URL: http://notification-service:8000
       INTEGRATION_SERVICE_URL: http://integration-service:8000
+      RECOVERY_COORDINATOR_URL: http://recovery-coordinator:8000
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
       GATEWAY_TIMEOUT_SECONDS: ${GATEWAY_TIMEOUT_SECONDS:-15}
       REDIS_URL: redis://redis:6379/0
@@ -27,10 +28,6 @@ services:
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_API_URL: ${LLM_API_URL:-https://api.openai.com/v1/chat/completions}
       LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
-      KUBECONFIG: /root/.kube/config
-      K8S_NAMESPACE: ${K8S_NAMESPACE:-self-heal}
-    volumes:
-      - ${USERPROFILE:-${HOME}}/.kube:/root/.kube:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=3)"]
       interval: 10s

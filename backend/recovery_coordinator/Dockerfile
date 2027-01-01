@@ -10,4 +10,6 @@ COPY backend/failure_simulator/ ./backend/failure_simulator/
 COPY backend/recovery_coordinator/ ./backend/recovery_coordinator/
 COPY backend/recovery_intelligence/ ./backend/recovery_intelligence/
 
-CMD ["python", "-m", "backend.recovery_coordinator.coordinator"]
+EXPOSE 8000
+
+CMD ["uvicorn", "backend.recovery_coordinator.api:app", "--host", "0.0.0.0", "--port", "8000"]

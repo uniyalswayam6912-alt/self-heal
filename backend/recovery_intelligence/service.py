@@ -5,7 +5,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from backend.observability.incidents import (
     AnomalyFinding,
@@ -36,20 +36,22 @@ from backend.recovery_intelligence.safety import validate_recommendation
 from backend.recovery_intelligence.verifier import verify_application_outcome
 
 
-def _get_recent_attempt_state(db, service_name: str, cfg: PolicyConfig) -> tuple[int, datetime | None]:
-    window_cutoff = datetime.now(timezone.utc) - timedelta(
-        seconds=max(cfg.cooldown_seconds * max(cfg.max_retries, 1), 300)
-    )
-    histories = db.scalars(
+def _get_recent_attempt_state(
+    db, service_name: str, incident_id: int
+) -> tuple[int, datetime | None]:
+    incident_attempt_count = db.scalar(
+        select(func.count(RecoveryHistory.id)).where(RecoveryHistory.incident_id == incident_id)
+    ) or 0
+    last_target_attempt = db.scalar(
         select(RecoveryHistory)
         .join(IncidentRecord, RecoveryHistory.incident_id == IncidentRecord.id)
         .where(
             IncidentRecord.affected_service == service_name,
-            RecoveryHistory.started_at >= window_cutoff,
         )
         .order_by(RecoveryHistory.started_at.desc())
-    ).all()
-    return len(histories), (histories[0].started_at if histories else None)
+        .limit(1)
+    )
+    return int(incident_attempt_count), (last_target_attempt.started_at if last_target_attempt else None)
 
 
 def _verify_worker_canary_job(session_factory, timeout_seconds: float = 65.0) -> dict[str, Any] | None:
@@ -223,7 +225,9 @@ def recommend_for_incident(
         incident = db.get(IncidentRecord, incident_id)
         active = incident is not None and incident.status in {"open", "recovering"}
         tenant_id = incident.tenant_id if incident is not None else None
-        attempt_count, last_attempt_at = _get_recent_attempt_state(db, evidence.affected_service, cfg)
+        attempt_count, last_attempt_at = _get_recent_attempt_state(
+            db, evidence.affected_service, incident_id
+        )
 
         safety = validate_recommendation(
             recommendation=recommendation,
@@ -464,7 +468,9 @@ def execute_approved_decision(
 
         incident = db.get(IncidentRecord, record.incident_id)
         incident_active = incident is not None and incident.status in {"open", "recovering"}
-        attempt_count, last_attempt_at = _get_recent_attempt_state(db, record.target_service, cfg)
+        attempt_count, last_attempt_at = _get_recent_attempt_state(
+            db, record.target_service, record.incident_id
+        )
 
         rec = RecoveryRecommendation(
             diagnosed_root_cause=record.diagnosed_root_cause,
@@ -853,36 +859,17 @@ def run_autonomous_recovery(
             tenant_id=tenant_id,
             notify_fn=notify_fn,
         )
-        # Deduplicate repeated escalated story events emitted by coordinator polling for the same escalation.
-        already_emitted = False
-        db_dup = session_factory()
-        try:
-            from backend.observability.incidents import SystemStoryEvent
-            already_emitted = (
-                db_dup.scalar(
-                    select(SystemStoryEvent.id).where(
-                        SystemStoryEvent.incident_id == incident_id,
-                        SystemStoryEvent.event_type == "escalated",
-                        SystemStoryEvent.detail.like(f"Escalation #{esc.id} %"),
-                    )
-                )
-                is not None
-            )
-        except Exception:
-            already_emitted = False
-        finally:
-            db_dup.close()
-        if not already_emitted:
-            emit_story_event(
-                session_factory,
-                tenant_id=tenant_id,
-                incident_id=incident_id,
-                node=decision.target_service,
-                event_type="escalated",
-                status="escalated",
-                source=decision.recommender_source,
-                detail=f"Escalation #{esc.id} created: {esc_reason}",
-            )
+        emit_story_event(
+            session_factory,
+            tenant_id=tenant_id,
+            incident_id=incident_id,
+            node=decision.target_service,
+            event_type="escalated",
+            status="escalated",
+            source=decision.recommender_source,
+            detail=f"Escalation #{esc.id} created: {esc_reason}",
+            idempotency_key=f"autonomous-escalated:{tenant_id}:{incident_id}",
+        )
         return {
             "incident_id": incident_id,
             "decision_id": decision.id,

@@ -1,8 +1,9 @@
 import hashlib
 import json
 import logging
+import math
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import httpx
@@ -14,6 +15,21 @@ logger = logging.getLogger(__name__)
 
 NON_EXECUTION_DECISIONS = {"no_action", "escalate", "unknown"}
 VALID_RECOMMENDATIONS = ALLOWED_ACTIONS | NON_EXECUTION_DECISIONS
+# Root cause values accepted by the deterministic recovery and escalation policies.
+POLICY_ROOT_CAUSE_CODES = {
+    "worker_or_process_crash",
+    "service_unhealthy",
+    "service_down",
+    "pod_crash",
+    "single_pod_unhealthy",
+    "high_latency",
+    "kafka_consumer_backlog",
+    "database_saturation",
+    "external_api_degradation",
+    "false_recovery_persistent_app_failure",
+    "insufficient_evidence",
+    "no_active_degradation",
+}
 MIN_CONFIDENCE_THRESHOLD = float(os.getenv("AI_MIN_CONFIDENCE", "0.55"))
 
 SYSTEM_PROMPT = """You are an SRE incident triage recommender for a microservices platform.
@@ -26,15 +42,30 @@ Do NOT invent new actions. Choose ONLY one value for "recommended_action" from:
 - "escalate" (good for database saturation, connection pool exhaustion, external API outages/rate-limits, or repeated failed recoveries)
 - "unknown" (use when evidence is missing, contradictory, or confidence < 0.55)
 
-Respond with a single JSON object ONLY with keys:
+Choose ONLY one exact value for "diagnosed_root_cause" from:
+- "worker_or_process_crash"
+- "service_unhealthy"
+- "service_down"
+- "pod_crash"
+- "single_pod_unhealthy"
+- "high_latency"
+- "kafka_consumer_backlog"
+- "database_saturation"
+- "external_api_degradation"
+- "false_recovery_persistent_app_failure"
+- "insufficient_evidence"
+- "no_active_degradation"
+
+Respond with a single JSON object ONLY. Include exactly these keys, with the shown types:
 {
-  "diagnosed_root_cause": "<concise string>",
+  "diagnosed_root_cause": "<one exact root-cause code from the list above>",
   "recommended_action": "<one allowed value>",
   "requested_replicas": <integer or null>,
   "confidence": <float 0.0 to 1.0>,
   "reasoning": "<concise explanation referencing evidence>",
   "supporting_evidence": ["<short fact>", ...]
-}"""
+}
+Use null for requested_replicas unless recommended_action is "scale_deployment". For scale_deployment, use a positive integer. Keep every supporting_evidence item a short string. Never return free-form root-cause descriptions."""
 
 
 @dataclass(frozen=True)
@@ -94,48 +125,66 @@ def parse_llm_response(raw_text: str, evidence: OperationalEvidence, model_name:
     if not isinstance(data, dict):
         raise ValueError("LLM response must be a JSON object")
 
-    required_keys = {"diagnosed_root_cause", "recommended_action", "confidence", "reasoning"}
+    required_keys = {
+        "diagnosed_root_cause",
+        "recommended_action",
+        "requested_replicas",
+        "confidence",
+        "reasoning",
+        "supporting_evidence",
+    }
     missing = required_keys - set(data.keys())
-    if missing:
-        raise ValueError(f"LLM response missing required keys: {sorted(missing)}")
+    extra = set(data.keys()) - required_keys
+    if missing or extra:
+        raise ValueError(
+            f"LLM response schema mismatch (missing={sorted(missing)}, extra={sorted(extra)})"
+        )
 
+    root_value = data["diagnosed_root_cause"]
+    if not isinstance(root_value, str) or root_value not in POLICY_ROOT_CAUSE_CODES:
+        raise ValueError(f"Unsupported LLM diagnosed_root_cause: {root_value!r}")
     action = data["recommended_action"]
     if not isinstance(action, str) or action not in VALID_RECOMMENDATIONS:
         raise ValueError(f"Unsupported LLM recommended_action: {action!r}")
 
-    try:
-        confidence = float(data["confidence"])
-    except (TypeError, ValueError) as exc:
-        raise ValueError("LLM confidence must be numeric") from exc
-
-    if not (0.0 <= confidence <= 1.0):
+    confidence_value = data["confidence"]
+    if isinstance(confidence_value, bool) or not isinstance(confidence_value, (int, float)):
+        raise ValueError("LLM confidence must be numeric")
+    confidence = float(confidence_value)
+    if not math.isfinite(confidence) or not (0.0 <= confidence <= 1.0):
         raise ValueError("LLM confidence must be between 0.0 and 1.0")
+    if confidence < MIN_CONFIDENCE_THRESHOLD:
+        raise ValueError(
+            f"LLM confidence below minimum ({confidence:.2f} < {MIN_CONFIDENCE_THRESHOLD:.2f})"
+        )
 
-    root_cause = str(data["diagnosed_root_cause"]).strip()[:200]
-    reasoning = str(data["reasoning"]).strip()[:1500]
-    if not root_cause or not reasoning:
-        raise ValueError("LLM diagnosed_root_cause and reasoning must be non-empty")
+    root_cause = root_value
+    reasoning_value = data["reasoning"]
+    if not isinstance(reasoning_value, str) or not reasoning_value.strip() or len(reasoning_value) > 1500:
+        raise ValueError("LLM reasoning must be a non-empty string of at most 1500 characters")
+    reasoning = reasoning_value.strip()
 
-    raw_replicas = data.get("requested_replicas")
+    raw_replicas = data["requested_replicas"]
     replicas: int | None = None
     if raw_replicas is not None:
         if isinstance(raw_replicas, bool) or not isinstance(raw_replicas, int):
             raise ValueError("LLM requested_replicas must be an integer or null")
+        if raw_replicas <= 0:
+            raise ValueError("LLM requested_replicas must be positive")
         replicas = raw_replicas
+    if action == "scale_deployment" and replicas is None:
+        raise ValueError("LLM scale_deployment requires positive requested_replicas")
+    if action != "scale_deployment" and replicas is not None:
+        raise ValueError("LLM requested_replicas is only valid for scale_deployment")
 
-    raw_support = data.get("supporting_evidence", [])
-    if not isinstance(raw_support, list):
-        raise ValueError("LLM supporting_evidence must be a list")
-    supporting = [str(item)[:200] for item in raw_support[:8]]
-
-    # Enforce low-confidence safeguard -> downgrade to unknown.
-    if confidence < MIN_CONFIDENCE_THRESHOLD and action != "unknown":
-        reasoning = (
-            f"Downgraded from '{action}' due to low confidence ({confidence:.2f} < {MIN_CONFIDENCE_THRESHOLD:.2f}). "
-            f"Original reasoning: {reasoning}"
-        )
-        action = "unknown"
-        replicas = None
+    raw_support = data["supporting_evidence"]
+    if (
+        not isinstance(raw_support, list)
+        or len(raw_support) > 8
+        or any(not isinstance(item, str) or not item.strip() or len(item) > 200 for item in raw_support)
+    ):
+        raise ValueError("LLM supporting_evidence must contain at most 8 non-empty strings of at most 200 characters")
+    supporting = [item.strip() for item in raw_support]
 
     return RecoveryRecommendation(
         diagnosed_root_cause=root_cause,
@@ -274,6 +323,7 @@ def recommend_with_rules(
     worker_hb = app.get("worker_heartbeats") or {}
     stale_workers = worker_hb.get("stale_workers") or []
     healthy_workers = worker_hb.get("healthy_workers") or []
+    has_healthy_worker_heartbeat = isinstance(healthy_workers, list) and bool(healthy_workers)
     worker_hb_unhealthy = app.get("worker_heartbeats_healthy") is False or bool(stale_workers)
     if (
         (replicas > 0 and ready_replicas < replicas)
@@ -286,7 +336,7 @@ def recommend_with_rules(
     ):
         worker_pod_restart = (
             evidence.affected_service == "background-job-worker"
-            and ((replicas >= 2 and ready_replicas >= 1) or len(healthy_workers) >= 1)
+            and has_healthy_worker_heartbeat
         )
         return RecoveryRecommendation(
             diagnosed_root_cause="worker_or_process_crash",
@@ -343,9 +393,9 @@ class LLMRecommender:
         self.api_url = (
             api_url
             if api_url is not None
-            else os.getenv("LLM_API_URL", "https://api.openai.com/v1/chat/completions")
+            else os.getenv("LLM_API_URL", "https://openrouter.ai/api/v1/chat/completions")
         ).strip()
-        self.model = (model if model is not None else os.getenv("LLM_MODEL", "gpt-4o-mini")).strip()
+        self.model = (model if model is not None else os.getenv("LLM_MODEL", "openrouter/free")).strip()
         self.timeout_seconds = timeout_seconds
 
     @property
@@ -388,8 +438,7 @@ class LLMRecommender:
             return _unknown_recommendation(
                 evidence,
                 "No operational telemetry, Kubernetes state, or logs available.",
-                source="llm" if self.is_configured else "rule_fallback",
-                model=self.model if self.is_configured else None,
+                source="rule_fallback",
             )
 
         if not self.is_configured:
@@ -400,11 +449,11 @@ class LLMRecommender:
                     and rule_rec.recommended_action == "restart_pod"
                     and rule_rec.diagnosed_root_cause == "worker_or_process_crash"
                 ):
-                    return rule_rec
+                    return replace(rule_rec, recommender_source="rule_fallback")
             return _unknown_recommendation(
                 evidence,
                 "LLM_API_KEY is not configured; escalating.",
-                source="llm",
+                source="llm_unavailable",
                 model=self.model,
             )
 
@@ -417,7 +466,7 @@ class LLMRecommender:
             return _unknown_recommendation(
                 evidence,
                 f"Rejected invalid LLM response: {exc}",
-                source="llm",
+                source="llm_rejected",
                 model=self.model,
             )
         except Exception as exc:
@@ -429,10 +478,10 @@ class LLMRecommender:
                     and rule_rec.recommended_action == "restart_pod"
                     and rule_rec.diagnosed_root_cause == "worker_or_process_crash"
                 ):
-                    return rule_rec
+                    return replace(rule_rec, recommender_source="rule_fallback")
             return _unknown_recommendation(
                 evidence,
                 f"LLM unavailable: {type(exc).__name__}",
-                source="llm",
+                source="llm_unavailable",
                 model=self.model,
             )

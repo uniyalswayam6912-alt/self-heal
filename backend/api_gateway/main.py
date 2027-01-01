@@ -3,14 +3,18 @@ import os
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from backend.dashboard.router import router as dashboard_router
+from backend.dashboard.router import (
+    DashboardUser,
+    get_dashboard_user,
+    router as dashboard_router,
+)
 from backend.failure_simulator.simulator import (
     get_active_simulation,
     list_active_simulations,
@@ -191,7 +195,10 @@ def get_simulations():
 
 
 @app.post("/simulations/start")
-def start_failure_simulation(request: SimulationStartRequest):
+def start_failure_simulation(
+    request: SimulationStartRequest,
+    user: DashboardUser = Depends(get_dashboard_user),
+):
     try:
         return start_simulation(
             target_service=request.target_service,
@@ -207,7 +214,10 @@ def start_failure_simulation(request: SimulationStartRequest):
 
 
 @app.post("/simulations/stop")
-def stop_failure_simulation(request: SimulationStopRequest):
+def stop_failure_simulation(
+    request: SimulationStopRequest,
+    user: DashboardUser = Depends(get_dashboard_user),
+):
     try:
         return stop_simulation(
             target_service=request.target_service,
